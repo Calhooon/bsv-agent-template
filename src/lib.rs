@@ -1037,7 +1037,9 @@ mod payment_gate_tests {
     use super::*;
     use bsv_middleware_cloudflare::UnverifiableReason;
 
-    const CHAINTRACKS: &str = "https://chaintracks.calhouninfra.com";
+    /// Reserved `.test` name (RFC 2606): never a real service, but still a usable
+    /// URL to the adapter, which refuses every `.invalid` host as a placeholder.
+    const CHAINTRACKS: &str = "https://chaintracks.test";
 
     #[test]
     fn header_service_is_the_configured_url_or_no_header_service() {
