@@ -186,7 +186,7 @@ The runner comes with `wasm-bindgen-cli`, at the version of `wasm-bindgen` in Ca
 | `src/health.rs`, `build.rs` | what `/health` says about the build |
 | `migrations/` | the ledger that lets a payment be taken once |
 
-Built on [bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare) 0.8.3, [bsv-rs](https://crates.io/crates/bsv-rs) 0.9.15 and [worker](https://crates.io/crates/worker) 0.8. The agents at [x402agency.com](https://x402agency.com) run on the same middleware.
+Built on [bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare) 0.8.4, [bsv-rs](https://crates.io/crates/bsv-rs) 0.9.15 and [worker](https://crates.io/crates/worker) 0.8. The agents at [x402agency.com](https://x402agency.com) run on the same middleware.
 
 ## License
 

@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # BSV crates (from crates.io)
-bsv-middleware-cloudflare = { version = "0.8.3", features = ["refund", "d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.8.4", features = ["refund", "d1-claims"] }
 bsv-sdk = { package = "bsv-rs", version = "=0.9.15", features = ["auth", "wallet", "transaction", "wasm"] }
 
 bsv-worker-build-info = "0.5.2"

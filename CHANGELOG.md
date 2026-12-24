@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.4 line - 2026-12-24
+
+- Move to adapter 0.8.4 and core 0.5.3; bsv-rs 0.9.15 and the other locked dependencies are unchanged.
+- The payment check asks your header service for all the heights a payment's proofs give in one call, `POST /findHeaderHexForHeights`, each height once. A header service without that route answers it with 404 or 405 and is read one height at a time by `GET /findHeaderHexForHeight`, as before.
+
+Upgrading a fork: take the new `Cargo.toml` and `Cargo.lock`. No source, migration or configuration changes.
+
 ## 0.8.3 line - 2026-12-24
 
 - Move to adapter 0.8.3, core 0.5.2, bsv-rs 0.9.15 and build info 0.5.2 on worker 0.8.7.
