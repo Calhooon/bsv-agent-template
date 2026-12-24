@@ -10,7 +10,7 @@ What the template does for you:
 
 ## From fork to a first paid call
 
-You need Rust, Node 20 or later, a Cloudflare account, and:
+Fork this repository and clone your fork with git: the build stamps the commit, so a copy without its `.git` folder does not build. You need Rust, Node 20 or later, a Cloudflare account, and:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -59,7 +59,7 @@ npx wrangler deploy
 In `src/lib.rs`:
 
 1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them. Return `Err`, do not panic: a panic ends the request with no answer and no refund.
-2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`.
+2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`. The template's 10 satoshis is a demonstration price: a coin that small costs more to spend than it holds. Price your work so that what you take is worth moving.
 3. Describe the route in `manifest`, so that clients can discover it.
 
 For another paid route, add a line to the `match` in `main` that calls `door::sell` with its price and its work.
@@ -103,7 +103,7 @@ Every answer below is signed, and none of them asks a buyer who has paid to pay 
 
 ## Settling by hand
 
-When a buyer asks you about a payment, look first at what they gave you: a txid is 64 hex characters, an identity key 66. If it is anything else, stop. Then find the payment in two places, the log and the ledger, and follow the steps.
+When a buyer asks you about a payment, look first at what they gave you: a txid is 64 hex characters, an identity key 66, and a quote (the payment's derivation prefix) is 64 letters, digits, `+` and `/`. If it is anything else, stop. Then find the payment in two places, the log and the ledger, and follow the steps.
 
 **The log.** In the Cloudflare dashboard, open your Worker, then Observability, and search for the txid. `wrangler.toml` turns these Workers Logs on. [Cloudflare keeps them](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for 7 days at most, so settle or copy a line that needs you before then. `npx wrangler tail` shows only what happens while it runs.
 
@@ -123,7 +123,7 @@ Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail:
 
 `ledger_unavailable`, `misconfigured` and `header_service` name no txid: the line says what to fix.
 
-What is missing counts too, so keep every line: stay under your Cloudflare account's daily log limit, which all your Workers share; keep what your own work logs well under [256 KB a request](https://developers.cloudflare.com/workers/platform/limits/#log-size), past which Cloudflare records no more of it; and leave `head_sampling_rate` at 1, its default. Even so, a missing line proves nothing: steps 5 and 6 below do not rest on one.
+What is missing counts too, so keep every line: stay under your Cloudflare account's daily log limit, which all your Workers share; keep what your own work logs well under [256 KB a request](https://developers.cloudflare.com/workers/platform/limits/#log-size), past which Cloudflare records no more of it; and leave `head_sampling_rate` at 1, its default. Even so, a missing line proves nothing: steps 5 and 7 below do not rest on one.
 
 **The ledger.**
 
@@ -131,7 +131,7 @@ What is missing counts too, so keep every line: stay under your Cloudflare accou
 npx wrangler d1 execute CLAIMS --remote --command "SELECT * FROM payment_claims WHERE txid = '<txid>'"
 ```
 
-A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment.
+A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment; if the buyer was told that another transaction used its quote, step 6 is theirs.
 
 **Leave the ledger as it is.** A held claim is what keeps a payment from being taken or served twice. Do not change or delete a row by hand.
 
@@ -142,15 +142,19 @@ A row shows that the payment was claimed: its quote (`nonce`), this agent, when 
 3. **The last line is `refund_owed`.** The door sent no refund and will not send one. Pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
 4. **The last line is `already_held`.** Find what else takes payments with this key, and what it did with this one. Only if nothing served or refunded it, refund it once, by hand, and write it down.
 5. **The ledger's `released` is 1, whether or not a line was kept.** The wallet did not confirm the credit, nothing was served, and the door freed the claim. Have the buyer present the same payment again. If it ends here again, the detail of `unconfirmed` says what to fix; then, once a block explorer shows the payment mined, have them present it again. Until it is mined, the buyer's coins have not moved.
-6. **Everything else with a row, whatever the log shows or does not show.** Do not pay by hand: a refund may still be on its way.
+6. **There is no row for this txid, and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later. It writes no log line for it.
+   - Ask the buyer for the quote, and run the query above with `WHERE nonce = '<quote>'`. The row's `txid` is the other transaction. If there is no row, or it names the buyer's own txid, this is not the step.
+   - Look the other transaction up in the log. If it was `served` and was never mined, the buyer already has the work, and this payment is the one that pays for it: nothing is owed.
+   - Otherwise, once a block explorer shows this payment mined, with at least your price in its first output, do the work for the buyer yourself, once, and write it down. That moves no money. Do not pay by hand on it.
+7. **Everything else with a row, whatever the log shows or does not show.** Do not pay by hand: a refund may still be on its way.
    - Wait until a block explorer shows the payment mined. Until then the buyer's coins have not moved.
    - If there is no line, ask the buyer for the quote in the row's `nonce`, which shows the payment is theirs.
    - Ask for a refund's receipt (below). If there is one, send it. On an error, ask again later.
    - If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. That moves no money, and the door will not serve or refund this payment again: its claim is held.
 
-To pay a buyer by hand, pay their identity key from any BRC-100 wallet that can pay one; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
+To pay a buyer by hand, ask them, through the contact they used, for the quote in the row's `nonce`, which shows the payment is theirs, and for a BSV address. Pay the amount to that address once, from any wallet; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
 
-**A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later; steps 2 and 6 say when to stop asking. `None` is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on. Until you have sent a receipt or done the work, tell the buyer that the payment is unsettled and that you still owe them.
+**A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later; steps 2 and 7 say when to stop asking. `None` is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on. Until you have sent a receipt or done the work, tell the buyer that the payment is unsettled and that you still owe them.
 
 ## Checks
 
