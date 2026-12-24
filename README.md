@@ -42,7 +42,9 @@ python3 brc31_helpers.py auth POST "http://localhost:8787/free"
 python3 brc31_helpers.py pay POST "http://localhost:8787/paid"   # 10 real satoshis
 ```
 
-The payment lands in your agent's own wallet, the one its key opens at the storage server. Refunds are paid from there, so put a first balance in it now: while nobody else is buying, set `PAID_ENDPOINT_PRICE` to a few thousand satoshis, buy once from yourself, and set your price back. Deployed with the same key, your agent has the same wallet.
+The payment lands in your agent's own wallet, the one its key opens at the storage server: by default the reference project's public one, named by `STORAGE_URL` in `src/door.rs`. Taking a payment costs nothing there. Each action that spends from your agent's wallet, today a refund, also pays that server a commission: 5,680 satoshis when this template was run there on 2026-12-24, an amount the server sets and may change. It is the second output of the refund's transaction, where anyone can check it.
+
+Refunds are paid from that wallet, so put a first balance in it now. For each refund you may owe at once, hold about 5,800 satoshis and the amount refunded: about 5,810 for one refund at the template's price of 10. While nobody else is buying, set `PAID_ENDPOINT_PRICE` to that sum or more, buy once from yourself with a wallet that holds it, and set your price back. Deployed with the same key, your agent has the same wallet.
 
 **5. Deploy it.** First set your `account_id` in `wrangler.toml`, and `OPERATOR_CONTACT` in `src/lib.rs`: where a buyer reaches you about a payment. It is `contact` in the manifest, and the answers that say to ask you point there.
 
@@ -59,7 +61,7 @@ npx wrangler deploy
 In `src/lib.rs`:
 
 1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them. Return `Err`, do not panic: a panic ends the request with no answer and no refund.
-2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`. The template's 10 satoshis is a demonstration price: a coin that small costs more to spend than it holds. Price your work so that what you take is worth moving.
+2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`. The template's 10 satoshis is a demonstration price: a coin that small costs more to spend than it holds, and each refund costs you the storage server's commission (step 4). Price your work, and choose your storage server, so that what you take is worth moving and covers the refunds you expect.
 3. Describe the route in `manifest`, so that clients can discover it.
 
 For another paid route, add a line to the `match` in `main` that calls `door::sell` with its price and its work.
@@ -70,7 +72,7 @@ Quotes do not expire, and a payment is held to the price of the day it arrives. 
 
 The template's price is fixed, and its quote is bound to this agent, not to a request or an amount. If your price depends on the request, keep a record that binds each quote to its request and its price, and hold the payment to that record.
 
-Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee, so keep some in it (step 4).
+Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee and the server's commission, so keep enough in it (step 4). `STORAGE_URL` can name any wallet storage server that speaks the same protocol: one you run or one you trust. One you can run yourself is [bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare), open source under MIT: a Cloudflare Worker with a D1 database, R2 storage and a KV namespace, its migrations in the repository. What a server takes for itself is its own rule, and on one you run that rule is yours: look before you rely on another's.
 
 ## Endpoints
 
@@ -144,7 +146,7 @@ A row from before migration 0002 has no txid. Look for it by its quote, with `WH
 
 1. **There is a `served` line.** The buyer was answered. If the answer did not reach them, do the work for them again, once, and write it down.
 2. **There is a `refunded` line.** If the buyer does not have the refund, ask for its receipt (below) and send it. On an error, ask again later. If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the refund may still be on its way.
-3. **There is a `refund_owed` line.** The door sent no refund and will not send one. Once the payment is mined, pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
+3. **There is a `refund_owed` line.** The door sent no refund and will not send one; on the default storage server the likely cause is a wallet that held less than the refund, the commission and the network fee (step 4 of [the first paid call](#from-fork-to-a-first-paid-call)). Once the payment is mined, pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
 4. **There is an `already_held` line.** Find what else takes payments with this key, and what it did with this one. Only if nothing served or refunded it, and once it is mined, refund the amount of its first output once, by hand, and write it down.
 5. **The ledger's `released` is 1, whether or not a line was kept.** The wallet did not confirm the credit, nothing was served, and the door freed the claim. Have the buyer present the same payment again. If it is then refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If it ends here again, the detail of `unconfirmed` says what to fix; then, once a block explorer shows the payment mined, have them present it again. If it still ends here a day after the payment was mined, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the door can still take this payment.
 6. **There is a `quote_used` line, or there is no row for this txid and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later.
@@ -157,7 +159,7 @@ A row from before migration 0002 has no txid. Look for it by its quote, with `WH
    - Ask for a refund's receipt (below). If there is one, send it. On an error, ask again later.
    - If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. That moves no money, and the door will not serve or refund this payment again: its claim is held.
 
-To pay a buyer by hand, ask them, through the contact they used, for the quote, and compare it with the row's `nonce`; do not send them yours. A match shows the payment is theirs. Ask for a BSV address too. Pay the amount to that address once, from any wallet; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
+To pay a buyer by hand, ask them, through the contact they used, for the quote, and compare it with the row's `nonce`; do not send them yours. A match shows the payment is theirs. Ask for a BSV address too. Pay the amount to that address once, from any wallet; it need not be your agent's, and a wallet that does not use the default storage server pays it no commission. Such a payment leaves no trace in your agent's log: write it down.
 
 **A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later; steps 2 and 7 say when to stop asking. `None` is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on. Until you have sent a receipt or done the work, tell the buyer that the payment is unsettled and that you still owe them.
 
