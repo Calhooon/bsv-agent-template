@@ -26,6 +26,8 @@ echo "SERVER_PRIVATE_KEY=$(openssl rand -hex 32)" > .dev.vars   # gitignored
 
 **2. Your header service.** Payments are checked against block headers, and you choose whose. Run one, for example [chaintracks-cloudflare](https://github.com/Calhooon/chaintracks-cloudflare) or [chaintracks-server](https://github.com/bsv-blockchain/chaintracks-server), and put its URL in `CHAINTRACKS_URL` in `wrangler.toml`. If it is a Worker in your own account, declare the `HEADERS` binding there instead.
 
+Since adapter 0.8.4 the door asks it for all of a payment's block heights in one call, `POST /findHeaderHexForHeights`; a service without that route must answer the call with 404 or 405, and is then read one height at a time by `GET /findHeaderHexForHeight`. If it answers anything else, the payment is not checked: the buyer gets a 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, nothing is taken, and they send the same payment again.
+
 **3. Run it.**
 
 ```bash
