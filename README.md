@@ -132,7 +132,9 @@ What is missing counts too, so keep every line: stay under your Cloudflare accou
 npx wrangler d1 execute CLAIMS --remote --command "SELECT * FROM payment_claims WHERE txid = '<txid>'"
 ```
 
-A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment. A row from before migration 0002 has no txid: look for it by its quote, with `WHERE nonce = '<quote>'`. If the payment was refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If the buyer was told that another transaction used its quote, step 6 is theirs.
+A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment. If the payment was refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If the buyer was told that another transaction used its quote, step 6 is theirs.
+
+A row from before migration 0002 has no txid. Look for it by its quote, with `WHERE nonce = '<quote>'`. It does not show which payment used its quote, so no step below is for it. The template's version of that time normally answered or refunded what it took, it logged nothing, and a refund it sent has no receipt to be found as below. If you are satisfied that a buyer got neither, do the work for them yourself, once for that quote, and write the quote down. Do not pay by hand.
 
 **Leave the ledger as it is.** A held claim is what keeps a payment from being taken or served twice. Do not change or delete a row by hand.
 
@@ -148,9 +150,9 @@ A row shows that the payment was claimed: its quote (`nonce`), this agent, when 
 6. **There is a `quote_used` line, or there is no row for this txid and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later.
    - If there is no `quote_used` line, have the buyer present the same payment again: the door checks it, takes nothing, and writes the line. Without that line, this is not the step.
    - Run the query above with `WHERE nonce = '<quote>'`, the quote in that line. The row's `txid` is the other transaction. Look it up in the log.
-   - Wait until a block explorer shows this payment mined. If, a day after that, the other transaction is still not mined, and it was `served` or `refunded` to this same buyer, nothing is owed: this payment is the one that pays for it.
+   - Wait until a block explorer shows this payment mined, and a day more. If the other transaction is still not mined, ask for the receipt of its refund too (below), unless it was `served` or `refunded`. If it was `served` or `refunded` to this same buyer, or there is a receipt, which you send them, nothing is owed: this payment is the one that pays for it. If asking is still an error after another day, take it that there is none.
    - Otherwise do the work for the buyer in that line yourself, once, and write it down. Do not pay by hand on it.
-7. **Everything else with a row, whatever the log shows or does not show.** Do not pay by hand: a refund may still be on its way.
+7. **Everything else with a row for this txid, whatever the log shows or does not show.** Do not pay by hand: a refund may still be on its way.
    - If there is no line, ask the buyer for the quote, and compare it with the row's `nonce`; do not send them yours. A match shows the payment is theirs. Ask for their identity key too: the receipt call below needs it.
    - Ask for a refund's receipt (below). If there is one, send it. On an error, ask again later.
    - If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. That moves no money, and the door will not serve or refund this payment again: its claim is held.
