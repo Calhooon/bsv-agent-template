@@ -276,7 +276,10 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             Err(answer) => return answer,
         };
         match work().await {
-            Ok(result) => served(&paid, result),
+            Ok(result) => {
+                self.log("served", &paid.txid, &paid.satoshis.to_string());
+                served(&paid, result)
+            }
             Err(why) => {
                 self.log("work_failed", &paid.txid, &why);
                 self.give_back(&paid).await
@@ -357,7 +360,7 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
                 return Err(Answer::error(
                     400,
                     "ERR_PAYMENT_INVALID",
-                    "This quote was already used by another transaction, and a quote is paid once. Nothing was taken for this payment. Do not pay again: ask the operator of this service about both payments.",
+                    "This quote was already used by another transaction, and a quote is paid once. Nothing was taken for this payment. Do not pay again: ask the operator of this service (`contact` in its manifest) about both payments.",
                 ))
             }
             PrefixTake::NotHeld(_) => return Err(already_presented(&paid.txid)),
@@ -419,33 +422,37 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             }
             Err(err) => err,
         };
-        let state = match &err {
-            RefundError::ProcessAction(_) => {
-                "The refund was started and is not confirmed, so it is still owed to you."
-            }
+        let (event, state) = match &err {
+            // It may have been sent: never logged as one that was not.
+            RefundError::ProcessAction(_) => (
+                "refund_unconfirmed",
+                "The refund was started and is not confirmed, so it is still owed to you.",
+            ),
             RefundError::KeyDerivation(_)
             | RefundError::CreateAction(_)
             | RefundError::Signing(_)
-            | RefundError::BeefConstruction(_) => {
-                "The refund could not be paid now, and is owed to you."
-            }
+            | RefundError::BeefConstruction(_) => (
+                "refund_owed",
+                "The refund could not be paid now, and is owed to you.",
+            ),
         };
         self.log(
-            "refund_owed",
+            event,
             &paid.txid,
             &format!("{} satoshis: {err}", paid.satoshis),
         );
         let mut answer = Answer::error(
             500,
             "ERR_SERVICE_FAILED_REFUND_FAILED",
-            format!("The service failed after your payment was taken. {state} Do not pay again: keep this signed answer and claim the refund from the operator of this service."),
+            format!("The service failed after your payment was taken. {state} Do not pay again: keep this signed answer and claim the refund from the operator of this service (`contact` in its manifest)."),
         );
         answer.body["txid"] = paid.txid.clone().into();
         answer.body["owed_sats"] = paid.satoshis.into();
         answer
     }
 
-    /// One line for the operator, in `wrangler tail`.
+    /// One line for the operator, in the Worker's log. The README's "Settling
+    /// by hand" says what each event means.
     fn log(&self, event: &str, txid: &str, detail: &str) {
         log(&format!(
             "payment.{event} txid={txid} buyer={} {detail}",
@@ -474,7 +481,7 @@ fn already_presented(txid: &str) -> Answer {
     let mut answer = Answer::error(
         409,
         "ERR_PAYMENT_REPLAYED",
-        "This payment is already being processed or was already used. It is not taken twice. Do not pay again for the same request: ask the operator of this service what became of it, by its txid.",
+        "This payment is already being processed or was already used. It is not taken twice. Do not pay again for the same request: ask the operator of this service (`contact` in its manifest) what became of it, by its txid.",
     );
     answer.body["txid"] = txid.into();
     answer
@@ -518,7 +525,7 @@ fn refusal(err: &PaymentVerifyError) -> Answer {
     }
 }
 
-const ASK_OPERATOR: &str = "Do not pay again on this answer: keep this payment, with its derivation prefix and suffix, and ask the operator of this service.";
+const ASK_OPERATOR: &str = "Do not pay again on this answer: keep this payment, with its derivation prefix and suffix, and ask the operator of this service (`contact` in its manifest).";
 
 /// A payment that is not proven good: either this service did not judge it
 /// (413 and 422, no verdict on the payment), or what was sent does not hold.
@@ -563,9 +570,11 @@ fn unverified(err: &PaymentVerifyError, reason: &UnverifiableReason) -> Answer {
 }
 
 fn log(line: &str) {
+    #[cfg(test)]
+    tests::LOGGED.with_borrow_mut(|lines| lines.push(line.into()));
     #[cfg(target_arch = "wasm32")]
     worker::console_log!("{line}");
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(test, target_arch = "wasm32")))]
     let _ = line;
 }
 

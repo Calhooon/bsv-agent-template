@@ -6,12 +6,24 @@ use bsv_middleware_cloudflare::{
     core::{store::MemoryStore, MerkleRoot, ServiceError},
     expected_brc29_locking_script, ErrorAnswer, UrlHeaderService,
 };
-use bsv_sdk::primitives::{sha256d, to_base64};
+use bsv_sdk::primitives::{sha256, sha256d, to_base64};
 use bsv_sdk::script::{LockingScript, UnlockingScript};
 use bsv_sdk::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput, ATOMIC_BEEF,
 };
 use std::cell::{Cell, RefCell};
+
+thread_local! {
+    /// What the door logged in this test.
+    pub(super) static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The events logged for one payment, in order. Every line names the buyer.
+fn events(shop: &Shop, payment: &Payment) -> Vec<String> {
+    let named = format!(" txid={} buyer={} ", payment.txid(), shop.buyer);
+    let event = |line: &String| Some(line.split_once(&named)?.0.to_string());
+    LOGGED.with_borrow(|lines| lines.iter().filter_map(event).collect())
+}
 
 const PRICE: u64 = 100;
 /// Between the Genesis and Chronicle upgrades.
@@ -299,6 +311,45 @@ async fn a_credited_payment_is_served_with_its_receipt() {
     assert!(shop.wallet.refunds.borrow().is_empty());
 }
 
+#[tokio::test]
+async fn a_served_payment_and_one_never_answered_leave_different_records() {
+    let coin = coin(OP_TRUE);
+    let shop = Shop::new(&coin);
+    let payment = shop.payment(&[&coin], PRICE).await;
+    assert_eq!(shop.pay(&payment).await.status, 200);
+    assert_eq!(
+        events(&shop, &payment),
+        ["payment.credited", "payment.served"]
+    );
+
+    // The work never returns, and the request is dropped.
+    let shop = Shop::new(&coin);
+    let payment = shop.payment(&[&coin], PRICE).await;
+    let door = Door {
+        key: &shop.key,
+        buyer: &shop.buyer,
+        price: PRICE,
+        work_limit: None,
+        headers: &shop.headers,
+        claims: Claims(&shop.claims),
+        wallet: &shop.wallet,
+    };
+    let stuck = door.sell(Some(payment.again()), std::future::pending);
+    let ended = tokio::select! {
+        biased;
+        _ = stuck => true,
+        _ = async { while shop.wallet.takes.get() == 0 { tokio::task::yield_now().await } } => false,
+    };
+    assert!(!ended);
+    assert_eq!(events(&shop, &payment), ["payment.credited"]);
+}
+
+#[test]
+fn the_log_is_kept_by_the_shipped_configuration() {
+    let shipped = include_str!("../wrangler.toml");
+    assert!(shipped.contains("\n[observability]\nenabled = true\n"));
+}
+
 // (c)
 #[tokio::test]
 async fn a_payment_that_does_not_verify_is_refused_before_anything_is_taken() {
@@ -443,6 +494,8 @@ async fn a_payment_presented_again_is_answered_as_that_payment_and_taken_once() 
     let answer = shop.pay(&payment).await;
     assert_eq!(refused(&answer), is(409, "ERR_PAYMENT_REPLAYED"));
     assert_eq!(answer.body["txid"], payment.txid());
+    let text = answer.body["description"].as_str().unwrap();
+    assert!(text.contains("`contact` in its manifest"), "{text}");
 
     let script = shop.script(&payment.prefix);
     let second = paying(
@@ -558,6 +611,14 @@ async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
         })
     );
     assert!(!answer.body.to_string().contains("secret"));
+    assert_eq!(
+        events(&shop, &payment),
+        [
+            "payment.credited",
+            "payment.work_failed",
+            "payment.refunded"
+        ]
+    );
     assert_eq!(shop.pay(&payment).await.status, 409);
     assert_eq!(*shop.wallet.refunds.borrow(), [137]);
 }
@@ -565,12 +626,23 @@ async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
 #[tokio::test]
 async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
     let coin = coin(OP_TRUE);
-    for (err, told) in [
+    let not_sent = "payment.refund_owed";
+    for (err, told, logged) in [
         (
             RefundError::CreateAction("down".into()),
             "could not be paid",
+            not_sent,
         ),
-        (RefundError::ProcessAction("lost".into()), "not confirmed"),
+        (
+            RefundError::BeefConstruction("cut".into()),
+            "could not be paid",
+            not_sent,
+        ),
+        (
+            RefundError::ProcessAction("lost".into()),
+            "not confirmed",
+            "payment.refund_unconfirmed",
+        ),
     ] {
         let shop = Shop::new(&coin);
         let payment = shop.payment(&[&coin], 137).await;
@@ -584,8 +656,30 @@ async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
         assert_eq!(answer.body["txid"], payment.txid());
         let text = answer.body["description"].as_str().unwrap();
         assert!(text.contains(told), "{text}");
+        assert_eq!(
+            events(&shop, &payment),
+            ["payment.credited", "payment.work_failed", logged]
+        );
         assert_eq!(shop.pay(&payment).await.status, 409);
         assert_eq!(shop.wallet.refunds.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn the_manifest_describes_the_refund_derivation_the_door_uses() {
+    let txid = "ab".repeat(32);
+    let (prefix, suffix) = refund_derivation(&PaymentOutpoint {
+        txid: txid.clone(),
+        vout: PAID_OUTPUT,
+    });
+    let manifest = crate::manifest(&key(1).to_hex()).unwrap();
+    let format = &manifest["capabilities"]["refundFormat"];
+    for (half, name) in [(prefix, "derivationPrefix"), (suffix, "derivationSuffix")] {
+        // The words quote the text that is hashed.
+        let words = format[name].as_str().unwrap();
+        let hashed = words.split('\'').nth(1).unwrap_or_default();
+        let hashed = hashed.replace("<txid>", &txid);
+        assert_eq!(to_base64(&sha256(hashed.as_bytes())), half, "{words}");
     }
 }
 

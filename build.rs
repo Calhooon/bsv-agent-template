@@ -1,11 +1,12 @@
-// Keep the keeper crate's capture, adapting the engine-free fleet's policy.
+// What /health says about this build: bsv-worker-build-info captures it, and
+// two of its values are set again below.
 use std::process::Command;
 
 fn main() {
     bsv_worker_build_info::emit();
     println!("cargo:rerun-if-changed=build.rs");
 
-    // The keeper includes untracked files; fleet provenance counts tracked edits.
+    // `dirty` counts edits to tracked files only, not files git does not track.
     let status = Command::new("git")
         .args([
             "--no-optional-locks",

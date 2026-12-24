@@ -6,7 +6,7 @@ What the template does for you:
 
 - **Knows who is asking.** Every request is signed by the caller, every answer to them is signed by you ([BRC-31](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0031.md)).
 - **Quotes, checks and takes the payment.** An unpaid call gets a 402 with the price. A payment ([BRC-29](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0029.md)) is verified against block headers before anything is taken, and is taken once.
-- **Gives the money back.** If your work fails after a payment was taken, the buyer is refunded in the same answer.
+- **Gives the money back.** If your work returns an error after a payment was taken, the buyer is refunded in the same answer, or told, signed, what you owe them.
 
 ## From fork to a first paid call
 
@@ -34,14 +34,17 @@ npm run dev                                   # http://localhost:8787
 curl http://localhost:8787/health
 ```
 
-**4. Buy from it.** The buyer is any [BRC-100](https://github.com/bitcoin-sv/BRCs/blob/master/wallet/0100.md) wallet, such as [MetaNet Client](https://projectbabbage.com) with a few satoshis in it. With `brc31_helpers.py` from the [x402 client](https://github.com/Calgooon/x402):
+**4. Buy from it.** The buyer is any [BRC-100](https://github.com/bitcoin-sv/BRCs/blob/master/wallet/0100.md) wallet, such as [MetaNet Client](https://projectbabbage.com) with a few satoshis in it. The helper below is in `skills/x402/scripts/` of the [x402 client](https://github.com/Calgooon/x402). It needs Python 3.9 or later and the `requests` package; that repository's README says how to install them.
 
 ```bash
+cd x402/skills/x402/scripts                   # in your clone of the x402 client
 python3 brc31_helpers.py auth POST "http://localhost:8787/free"
 python3 brc31_helpers.py pay POST "http://localhost:8787/paid"   # 10 real satoshis
 ```
 
-**5. Deploy it.**
+The payment lands in your agent's own wallet, the one its key opens at the storage server. Refunds are paid from there, so put a first balance in it now: while nobody else is buying, set `PAID_ENDPOINT_PRICE` to a few thousand satoshis, buy once from yourself, and set your price back. Deployed with the same key, your agent has the same wallet.
+
+**5. Deploy it.** First set your `account_id` in `wrangler.toml`, and `OPERATOR_CONTACT` in `src/lib.rs`: where a buyer reaches you about a payment. It is `contact` in the manifest, and the answers that say to ask you point there.
 
 ```bash
 npx wrangler kv namespace create AUTH_SESSIONS     # its id goes in wrangler.toml
@@ -51,21 +54,23 @@ grep '^SERVER_PRIVATE_KEY=' .dev.vars | cut -d= -f2 | npx wrangler secret put SE
 npx wrangler deploy
 ```
 
-Set your `account_id` in `wrangler.toml` first.
-
 ## Sell your own work
 
 In `src/lib.rs`:
 
-1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them.
+1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them. Return `Err`, do not panic: a panic ends the request with no answer and no refund.
 2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`.
 3. Describe the route in `manifest`, so that clients can discover it.
 
 For another paid route, add a line to the `match` in `main` that calls `door::sell` with its price and its work.
 
-Refuse a request you cannot serve before you call `door::sell`: then nobody pays for it. Quotes do not expire, so raise a price only when no quote is waiting to be paid: a payment is held to the price of the day it arrives.
+Refuse a request you cannot serve before you call `door::sell`: then nobody pays for it.
 
-Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee, so keep some in it.
+Quotes do not expire, and a payment is held to the price of the day it arrives. If a buyer paid an older, lower quote, set the old price again, have them present the same payment, then raise it.
+
+The template's price is fixed, and its quote is bound to this agent, not to a request or an amount. If your price depends on the request, keep a record that binds each quote to its request and its price, and hold the payment to that record.
+
+Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee, so keep some in it (step 4).
 
 ## Endpoints
 
@@ -93,23 +98,61 @@ Every answer below is signed, and none of them asks a buyer who has paid to pay 
 | 503 `ERR_PAYMENT_UNCONFIRMED` | the wallet did not confirm the credit; nothing was served | sends the same payment again |
 | 409 `ERR_PAYMENT_REPLAYED` | this payment was already presented | asks you about it, by its txid |
 | 500 `ERR_SERVICE_FAILED_REFUND_ISSUED` | the work failed | takes the refund in `refund` |
-| 500 `ERR_SERVICE_FAILED_REFUND_FAILED` | the work failed and the refund could not be paid then | claims `owed_sats` from you with this signed answer |
+| 500 `ERR_SERVICE_FAILED_REFUND_FAILED` | the work failed and the refund was not paid, or not confirmed, then | claims `owed_sats` from you with this signed answer |
 | 500 `ERR_SERVER_MISCONFIGURED` | your header service, key or work limit is not usable; nothing was taken | sends the same payment once you have fixed it |
 
-When a buyer asks you about a payment, look for its txid in your Worker's log (`npx wrangler tail`, or Workers Logs if you turn them on). Each line begins with `payment.` and an event: `credited`, `unconfirmed`, `already_held`, `claim_not_released`, `work_failed`, `refunded` or `refund_owed`.
+## Settling by hand
+
+When a buyer asks you about a payment, find its txid in two places.
+
+**The log.** In the Cloudflare dashboard, open your Worker, then Observability, and search for the txid. `wrangler.toml` turns these Workers Logs on. [Cloudflare keeps them](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for 7 days at most, so settle or copy a line that needs you before then. `npx wrangler tail` shows only what happens while it runs.
+
+Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail. What is missing counts too, so keep every line: stay under your plan's daily log limit, and leave `head_sampling_rate` at 1, its default. Once the request is over:
+
+| Event | What it means | What you do |
+|:--|:--|:--|
+| `served` | the work was done and its answer built; the detail is the amount | nothing; if the answer did not reach the buyer, do the work for them again, or refund it once and write it down |
+| `refunded` | the refund was sent; the detail is its txid | nothing; if the answer did not reach the buyer, rebuild the receipt (below) and send it |
+| `refund_owed` | no refund was sent; the detail is the amount and why | pay that amount to that buyer once, and write down that you did: the log does not |
+| `refund_unconfirmed` | the refund may have been sent | do not pay by hand: ask for its receipt (below) |
+| `work_failed`, then nothing | the request ended during the refund, which may have been sent | the same: do not pay by hand, ask for its receipt |
+| `credited`, then nothing | the buyer paid the amount in the detail and was not answered | refund that amount once, and write it down |
+| `unconfirmed` | the wallet did not confirm the credit, and nothing was served | have the buyer present the same payment again |
+| `claim_not_released`, after `unconfirmed` | the same, but the ledger still holds the claim, so the buyer meets a 409 | free the claim (below), then have the buyer present the same payment again |
+| no line, and the ledger holds the claim | the request ended before the wallet's answer was known | the same: free the claim (below), then have the buyer present the same payment again |
+| `already_held` | your wallet had this payment before this door saw it, and nothing was served here | find what else takes payments with this key, and what it did with this one; if nothing served or refunded it, refund it once |
+
+`ledger_unavailable`, `misconfigured` and `header_service` name no txid: nothing was taken, and the line says what to fix.
+
+**The ledger.**
+
+```bash
+npx wrangler d1 execute CLAIMS --remote --command "SELECT * FROM payment_claims WHERE txid = '<txid>'"
+```
+
+A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment.
+
+**A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later. `None` alone is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on.
+
+**Free a claim** only when the log still covers the time since `created_at` and shows no `credited` for this txid:
+
+```bash
+npx wrangler d1 execute CLAIMS --remote --command "UPDATE payment_claims SET released = 1 WHERE txid = '<txid>' AND released = 0"
+```
 
 ## Checks
 
 ```bash
 cargo test                                         # the door's rules, on real payment bytes
-cargo test --target wasm32-unknown-unknown         # every answer signed; needs wasm-bindgen-test-runner
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+  cargo test --target wasm32-unknown-unknown       # every answer signed
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check
 tools/ci/secrets_scan.sh origin/main
 ```
 
-CI runs all of them, and builds the Worker, on every pull request.
+The runner comes with `wasm-bindgen-cli`, at the version of `wasm-bindgen` in Cargo.lock. CI runs all of them, and builds the Worker, on every pull request.
 
 ## Files
 

@@ -3,16 +3,19 @@
 ## 0.8.3 line - 2026-12-24
 
 - Move to adapter 0.8.3, core 0.5.2, bsv-rs 0.9.15 and build info 0.5.2 on worker 0.8.7.
-- The paid route is one call, `door::sell`. A forker replaces one function, `paid_work`: its `Ok` is served, its `Err` refunds the buyer the verified amount in the signed answer. A refund that cannot be paid then is told, signed, with `owed_sats`.
+- The paid route is one call, `door::sell`. A forker replaces one function, `paid_work`: its `Ok` is served, its `Err` refunds the buyer the verified amount in the signed answer. A refund that is not paid or not confirmed then is told, signed, with `owed_sats`.
 - A payment past this service's work, memory or size bounds, or with a spend it cannot settle, is answered as not judged: 422 `ERR_PAYMENT_WORK`, `ERR_PAYMENT_MEMORY`, `ERR_NOT_JUDGED`, or 413 `ERR_PAYMENT_SIZE`. These were 400 `ERR_PAYMENT_INVALID`.
-- A payment presented again is 409 `ERR_PAYMENT_REPLAYED` with its txid. A wallet answer that is not a credit is a retryable 503 `ERR_PAYMENT_UNCONFIRMED` and serves nothing. No refusal asks a payer for another payment.
+- A payment presented again is 409 `ERR_PAYMENT_REPLAYED` with its txid. A payment the wallet already held when the door first saw it is the same 409, and its claim is kept. Any other wallet answer that is not a credit is a retryable 503 `ERR_PAYMENT_UNCONFIRMED`. Neither serves anything. No refusal asks a payer for another payment.
 - A quote is bound in the D1 ledger to the transaction that pays it, and no longer expires or needs a KV write.
 - The header service can be a service binding, `HEADERS`; `CHAINTRACKS_URL` is used without one. A service that cannot take a payment says so before it quotes a price.
+- The log says what became of each credited payment: `payment.served`, `payment.refunded`, `payment.refund_owed` (not sent) or `payment.refund_unconfirmed` (may have been sent). `wrangler.toml` turns Workers Logs on, and the README has "Settling by hand".
+- The manifest has a `contact`, from `OPERATOR_CONTACT`, and its `refundFormat` states how a refund's derivation follows from the payment.
+- An `AGENT_NAME` that the ledger would refuse does not build.
 - `ORIGINATOR` is gone: a quote is bound to the server key, not to a name.
 - `/paid` answers its work under `result`. The `x-bsv-payment: body` form is gone: send the header or a multipart body.
 - CI installs the `worker-build` and `wasm-bindgen-cli` versions that Cargo.lock names.
 
-Upgrading a fork: run `npx wrangler d1 migrations apply CLAIMS --remote` (0002 adds two columns) before you deploy, and add `PAID_MESSAGE` if you keep the example.
+Upgrading a fork: run `npx wrangler d1 migrations apply CLAIMS --remote` (0002 adds two columns) before you deploy, add `[observability]` to your `wrangler.toml`, set `OPERATOR_CONTACT`, and add `PAID_MESSAGE` if you keep the example.
 
 ## 0.6.2 line - 2026-10-13
 
