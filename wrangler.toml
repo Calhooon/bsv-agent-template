@@ -38,5 +38,9 @@ database_id = "your-d1-database-id-here"
 CHAINTRACKS_URL = "https://chaintracks.invalid"
 # Script work units allowed for each payment input; unset means no bound.
 PAYMENT_WORK_LIMIT = "1000000"
+# The most satoshis that one refund may pay your wallet storage server as its own
+# charge, a whole number. Blank means none: a refund the server adds a charge to
+# is not sent, and you owe it. The README's step 4 says what to set.
+STORAGE_CHARGE_CAP = ""
 # What the example's /paid route sells.
 PAID_MESSAGE = "Payment received! Hello from bsv-agent-template."
