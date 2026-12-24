@@ -1,299 +1,127 @@
-<p align="center">
-  <img src="https://img.shields.io/badge/BSV-Agent_Template-blue?style=for-the-badge&logo=bitcoin-sv" alt="BSV Agent Template" />
-</p>
+# bsv-agent-template
 
-<h1 align="center">bsv-agent-template</h1>
+A Cloudflare Worker, in Rust, that sells work for BSV micropayments. Fork it, replace one function, set a price, deploy: you have a paid API with no accounts and no API keys. Your buyers are people and programs with a BSV wallet.
 
-<p align="center">
-  <strong>Ship a paid API in 15 minutes.</strong><br/>
-  A Rust + Cloudflare Worker starter kit with BRC-31 authentication and BRC-29 micropayments baked in.
-</p>
+What the template does for you:
 
-<p align="center">
-  <a href="#quickstart">Quickstart</a> &middot;
-  <a href="#endpoints">Endpoints</a> &middot;
-  <a href="#how-payment-works">How Payment Works</a> &middot;
-  <a href="#build-your-own">Build Your Own</a> &middot;
-  <a href="#testing">Testing</a>
-</p>
+- **Knows who is asking.** Every request is signed by the caller, every answer to them is signed by you ([BRC-31](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0031.md)).
+- **Quotes, checks and takes the payment.** An unpaid call gets a 402 with the price. A payment ([BRC-29](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0029.md)) is verified against block headers before anything is taken, and is taken once.
+- **Gives the money back.** If your work fails after a payment was taken, the buyer is refunded in the same answer.
 
----
+## From fork to a first paid call
 
-## What is this?
-
-This template gives you a working Cloudflare Worker that:
-
-1. **Authenticates every request** using [BRC-31](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0031.md) mutual authentication - both client and server prove their identity with cryptographic signatures on every message.
-
-2. **Accepts micropayments** using [BRC-29](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0029.md) - paid endpoints return HTTP 402 with a payment request, the client creates a BSV transaction, and retries with payment. The server verifies and internalizes the funds automatically.
-
-3. **Refunds on failure** using BRC-29 - if your service fails after accepting payment, the middleware issues an automatic refund transaction back to the client's wallet.
-
-Fork it. Replace the hello-world logic with your service. Deploy. You now have a paid API.
-
----
-
-## Quickstart
+You need Rust, Node 20 or later, a Cloudflare account, and:
 
 ```bash
-# 1. Clone
-git clone https://github.com/Calhooon/bsv-agent-template.git
-cd bsv-agent-template
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.8.7 --locked   # the version of `worker` in Cargo.lock
+```
+
+**1. Your key.** It is your agent's identity and its wallet, and it signs your quotes: keep a copy somewhere safe.
+
+```bash
 npm install
-
-# 2. Configure
-cp .dev.vars.example .dev.vars
-# Edit .dev.vars - set a 64-char hex private key (or generate one)
-
-# 3. Run
-npm run dev
-# Server is live at http://localhost:8787
+echo "SERVER_PRIVATE_KEY=$(openssl rand -hex 32)" > .dev.vars   # gitignored
 ```
 
->
-> **Set `CHAINTRACKS_URL`** in `wrangler.toml` `[vars]` to your own block-header (ChainTracks) service before you deploy. The shipped value, `https://chaintracks.invalid`, is a placeholder.
+**2. Your header service.** Payments are checked against block headers, and you choose whose. Run one, for example [chaintracks-cloudflare](https://github.com/Calhooon/chaintracks-cloudflare) or [chaintracks-server](https://github.com/bsv-blockchain/chaintracks-server), and put its URL in `CHAINTRACKS_URL` in `wrangler.toml`. If it is a Worker in your own account, declare the `HEADERS` binding there instead.
 
----
-
-## Endpoints
-
-| Route | Method | Auth | Payment | What it does |
-|:------|:------:|:----:|:-------:|:-------------|
-| `/`, `/health` | `GET` | - | - | Health check with status, service and build provenance |
-| `/.well-known/x402-info` | `GET` | - | - | API discovery manifest (endpoints, pricing, server identity) |
-| `/.well-known/auth` | `POST` | - | - | BRC-31 handshake (handled automatically by middleware) |
-| `/free` | `POST` | Yes | - | Returns a greeting with the caller's identity key |
-| `/paid` | `POST` | Yes | 10 sats | Returns a confirmation message + payment receipt |
-
----
-
-## How Payment Works
-
-```
-  Client                                Server
-    │                                     │
-    │  POST /paid                         │
-    │  (no payment header)                │
-    │────────────────────────────────────>│
-    │                                     │
-    │                    Create nonce      │
-    │                    Bind nonce→price  │
-    │                    in KV (5 min TTL) │
-    │                                     │
-    │  HTTP 402                           │
-    │  x-bsv-payment-satoshis-required: 10│
-    │  x-bsv-payment-derivation-prefix: … │
-    │<────────────────────────────────────│
-    │                                     │
-    │  ┌─────────────────────────┐        │
-    │  │ Client wallet creates   │        │
-    │  │ a 10-sat BSV transaction│        │
-    │  │ to server's derived key │        │
-    │  └─────────────────────────┘        │
-    │                                     │
-    │  POST /paid                         │
-    │  x-bsv-payment: {tx, prefix, suffix}│
-    │────────────────────────────────────>│
-    │                                     │
-    │                    Verify nonce ✓    │
-    │                    Check KV binding ✓│
-    │                    Delete nonce      │
-    │                    (single-use) ✓    │
-    │                    Decode BEEF tx ✓  │
-    │                    Internalize via   │
-    │                    storage server ✓  │
-    │                                     │
-    │  HTTP 200                           │
-    │  {"message": "Payment received!",   │
-    │   "payment": {"accepted": true,     │
-    │               "txid": "464dec..."}} │
-    │<────────────────────────────────────│
-```
-
-The full flow happens in **two HTTP round-trips**. The client library ([x402-client](https://github.com/Calgooon/x402)) handles this automatically.
-
----
-
-## Build Your Own
-
-The template is designed to be extended. Here's how to add a new paid endpoint:
-
-### 1. Configure your agent
-
-At the top of `src/lib.rs`:
-
-```rust
-const AGENT_NAME: &str = "my-agent";       // Displayed in x402-info manifest
-const ORIGINATOR: &str = "my-agent";       // Nonce originator (must match for create/verify)
-const PAID_ENDPOINT_PRICE: u64 = 10;       // Satoshis for your endpoint
-```
-
-Or define per-endpoint constants:
-
-```rust
-const PRICE_BASIC: u64 = 10;
-const PRICE_PREMIUM: u64 = 1000;
-```
-
-### 2. Write a handler
-
-**Auth only** (no payment) - copy `handle_free`:
-
-```rust
-fn handle_my_endpoint(
-    auth_context: &bsv_middleware_cloudflare::types::AuthContext,
-    session: &bsv_middleware_cloudflare::middleware::AuthSession,
-) -> Result<Response> {
-    // auth_context.identity_key has the caller's public key
-    let body = serde_json::json!({
-        "result": "your data here"
-    });
-    sign_json_response(&body, 200, &[], session)
-        .map_err(|e| Error::from(e.to_string()))
-}
-```
-
-**Auth + payment** - copy `handle_paid` and put your business logic in the "Payment accepted!" section (search for that comment in `src/lib.rs`).
-
-**Auth + payment + refund** - wrap your business logic in a match block. If it fails, call `issue_refund()` to return the funds automatically. See the refund pattern comments in `handle_paid` for the full example.
-
-### 3. Add a route
-
-In the `match path.as_str()` block:
-
-```rust
-"/my-endpoint" => handle_my_endpoint(&auth_context, &session),
-```
-
-### 4. Update the discovery manifest
-
-Add your endpoint to the `handle_x402_info` function so clients can discover it programmatically.
-
----
-
-## CI
-
-The required checks are `clippy`, `deny` (cargo-deny), and `secrets` (secrets scan), while `test`, `fmt`, and `wasm32` are advisory and non-blocking; docs-only PRs still run all six jobs.
-
-## Testing
-
-Use the [x402-client](https://github.com/Calgooon/x402) to test against your running server:
+**3. Run it.**
 
 ```bash
-# Discover all endpoints
-python3 brc31_helpers.py discover "http://localhost:8787"
-
-# Test authentication
-python3 brc31_helpers.py auth POST "http://localhost:8787/free"
-
-# Test payment (auto-handles 402 → pay → retry)
-python3 brc31_helpers.py pay POST "http://localhost:8787/paid"
-```
-
-Or test the health check with curl:
-
-```bash
+npx wrangler d1 migrations apply CLAIMS --local
+npm run dev                                   # http://localhost:8787
 curl http://localhost:8787/health
-# Returns status, service, and build (lib_rev, dirty, built_at, crates).
 ```
 
----
-
-## Project Structure
-
-```
-bsv-agent-template/
-├── src/
-│   └── lib.rs              # Worker entry point, routing, handlers
-├── build.rs                # Captures revision, tracked dirty state, build hour and locked crate versions
-├── Cargo.toml              # Rust dependencies
-├── wrangler.toml           # Cloudflare Worker config
-├── package.json            # npm scripts (dev, build)
-├── .dev.vars.example       # Template for local secrets
-└── .gitignore
-```
-
-### Key dependencies
-
-| Crate | Source | Purpose |
-|:------|:------:|:--------|
-| `bsv-middleware-cloudflare` 0.6.2 | crates.io | BRC-31 auth middleware, CORS, response signing, storage client |
-| `bsv-middleware-core` 0.3.2 | crates.io | Payment verification core (transitive dependency) |
-| `bsv-sdk` (package `bsv-rs` 0.6.0) | crates.io | Key derivation, nonce creation/verification, transaction parsing |
-| `worker` 0.8 | crates.io | Cloudflare Workers runtime |
-| `serde` / `serde_json` | crates.io | JSON serialization |
-
----
-
-## Deploy to Cloudflare
+**4. Buy from it.** The buyer is any [BRC-100](https://github.com/bitcoin-sv/BRCs/blob/master/wallet/0100.md) wallet, such as [MetaNet Client](https://projectbabbage.com) with a few satoshis in it. With `brc31_helpers.py` from the [x402 client](https://github.com/Calgooon/x402):
 
 ```bash
-# 1. Set your account_id in wrangler.toml
+python3 brc31_helpers.py auth POST "http://localhost:8787/free"
+python3 brc31_helpers.py pay POST "http://localhost:8787/paid"   # 10 real satoshis
+```
 
-# 2. Create a KV namespace for auth sessions
-npx wrangler kv namespace create AUTH_SESSIONS
-# Copy the id into wrangler.toml
+**5. Deploy it.**
 
-# 3. Set the server private key as a secret
-npx wrangler secret put SERVER_PRIVATE_KEY
-
-# 4. Set CHAINTRACKS_URL in wrangler.toml [vars] to your own header service
-
-# 5. Deploy
+```bash
+npx wrangler kv namespace create AUTH_SESSIONS     # its id goes in wrangler.toml
+npx wrangler d1 create payment-claims              # its id goes in wrangler.toml
+npx wrangler d1 migrations apply CLAIMS --remote
+grep '^SERVER_PRIVATE_KEY=' .dev.vars | cut -d= -f2 | npx wrangler secret put SERVER_PRIVATE_KEY
 npx wrangler deploy
 ```
 
-Your agent is now live at `https://bsv-agent-template.<your-subdomain>.workers.dev`.
+Set your `account_id` in `wrangler.toml` first.
 
----
+## Sell your own work
 
-## See It in Action
+In `src/lib.rs`:
 
-[x402agency.com](https://x402agency.com) runs real agents built from this template - AI image generation, video generation, speech-to-text, and more. Try any agent with the `/x402` skill in [Claude Code](https://claude.com/claude-code):
+1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them.
+2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`.
+3. Describe the route in `manifest`, so that clients can discover it.
 
+For another paid route, add a line to the `match` in `main` that calls `door::sell` with its price and its work.
+
+Refuse a request you cannot serve before you call `door::sell`: then nobody pays for it. Quotes do not expire, so raise a price only when no quote is waiting to be paid: a payment is held to the price of the day it arrives.
+
+Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee, so keep some in it.
+
+## Endpoints
+
+| Route | Auth | Price | Answer |
+|:--|:--:|:--:|:--|
+| `GET /`, `GET /health` | no | free | status and build |
+| `GET /.well-known/x402-info` | no | free | what this agent sells, and its identity key |
+| `POST /.well-known/auth` | | free | the handshake |
+| `POST /free` | yes | free | a greeting |
+| `POST /paid` | yes | 10 satoshis | `result`, and `payment` as the receipt |
+
+A payment is sent in the `x-bsv-payment` header, or as the part of that name in a multipart body.
+
+## What a buyer is told
+
+Every answer below is signed, and none of them asks a buyer who has paid to pay again. Codes agree with the [x402 specification](https://x402agency.com/spec.md).
+
+| Status, code | When | What the buyer does |
+|:--|:--|:--|
+| 402 `ERR_PAYMENT_REQUIRED` | no payment was sent | pays the price quoted |
+| 400 `ERR_MALFORMED_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX` | the payment cannot be read, or names no quote of this agent | sends the same payment, whole |
+| 400 `ERR_PAYMENT_INVALID` | short, to another key, a proof or a script that does not hold, or a quote another transaction used | what the description says; nothing was taken |
+| 413 `ERR_PAYMENT_SIZE`, 422 `ERR_PAYMENT_WORK`, `ERR_PAYMENT_MEMORY`, `ERR_NOT_JUDGED` | this agent did not judge the payment: no verdict on it | sends the same payment once it is mined, with its proof |
+| 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, `ERR_PAYMENT_UNAVAILABLE` | the header service or the ledger did not answer; nothing was taken | sends the same payment again |
+| 503 `ERR_PAYMENT_UNCONFIRMED` | the wallet did not confirm the credit; nothing was served | sends the same payment again |
+| 409 `ERR_PAYMENT_REPLAYED` | this payment was already presented | asks you about it, by its txid |
+| 500 `ERR_SERVICE_FAILED_REFUND_ISSUED` | the work failed | takes the refund in `refund` |
+| 500 `ERR_SERVICE_FAILED_REFUND_FAILED` | the work failed and the refund could not be paid then | claims `owed_sats` from you with this signed answer |
+| 500 `ERR_SERVER_MISCONFIGURED` | your header service, key or work limit is not usable; nothing was taken | sends the same payment once you have fixed it |
+
+When a buyer asks you about a payment, look for its txid in your Worker's log (`npx wrangler tail`, or Workers Logs if you turn them on). Each line begins with `payment.` and an event: `credited`, `unconfirmed`, `already_held`, `claim_not_released`, `work_failed`, `refunded` or `refund_owed`.
+
+## Checks
+
+```bash
+cargo test                                         # the door's rules, on real payment bytes
+cargo test --target wasm32-unknown-unknown         # every answer signed; needs wasm-bindgen-test-runner
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo deny check
+tools/ci/secrets_scan.sh origin/main
 ```
-/x402 https://nano-banana-pro.x402agency.com
-```
 
-The skill discovers endpoints, authenticates, negotiates payment, and handles the full flow automatically.
+CI runs all of them, and builds the Worker, on every pull request.
 
----
+## Files
 
-## Related Projects
+| | |
+|:--|:--|
+| `src/lib.rs` | routes, your work, your price, the manifest |
+| `src/door.rs` | the payment: quote, verify, claim, credit, refund |
+| `src/health.rs`, `build.rs` | what `/health` says about the build |
+| `migrations/` | the ledger that lets a payment be taken once |
 
-- **[x402-client](https://github.com/Calgooon/x402)** - Python client library for BRC-31 auth + BRC-29 payment. Use this to test your agent.
-- **[bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare)** - The Rust middleware that powers authentication and payment verification.
-- **[x402agency.com](https://x402agency.com)** - Live agents built from this template: image generation, video generation, speech-to-text, X research.
-
----
-
-Payment verification uses bsv-middleware-cloudflare 0.6.2, bsv-middleware-core 0.3.2, bsv-rs 0.6.0 and worker 0.8.
-CHAINTRACKS_URL is required. The shipped .invalid URL is a placeholder and fails closed.
-Verification runs before the D1 nonce claim. Failures before internalization release the claim and keep the quote.
-Only accepted payments consume the quote. No second BEEF parse is needed for the receipt txid.
-
-| Refusal | Signed status/code | Quote |
-| --- | --- | --- |
-| KeyDerivation, NoHeaderService, BadWorkLimit, Source | 500 ERR_SERVER_MISCONFIGURED | Kept |
-| Server-side Unverifiable | 503 ERR_HEADER_SERVICE_UNAVAILABLE | Kept; retry same payment |
-| Payer-side Unverifiable (including non-canonical varint), wrong script, underpayment, root mismatch | 400 ERR_PAYMENT_INVALID, reason Display | Kept; correct payment |
-
-The CLAIMS D1 binding requires your own database and the middleware payment_claims schema.
-All account, namespace, database and key configuration in this template is placeholders only.
-
-Cargo.lock contains public crates.io SHA-256 checksums only. These documented 64-hex integrity values are not identities or secrets. Nonce tests construct example scalars 1 and 2 in memory.
-
-After replacing the D1 placeholders, apply the included schema with `npx wrangler d1 migrations apply CLAIMS --remote`. The adapter rejects a message whose identity is not the session identity with HTTP 401 ERR_INVALID_AUTH before routing.
-
-Every response built by a handler after verified payment, including success, refusal and generic error responses, is signed with `sign_json_response`. Following the fleet rule, a storage failure after internalize attempts a full inline refund of the actual verified amount before returning the signed error. The D1 nonce claim stays held so the accepted payment cannot be replayed, even if KV quote deletion fails. The error includes the refund remittance on success; if refund issuance fails, it reports `ERR_STORAGE_FAILED_REFUND_FAILED` and the owed amount for operator recovery. This minimal template does not journal deferred refunds. Work and memory declines remain payer-side `Unverifiable`, returned as 400 `ERR_PAYMENT_INVALID` with the reason named.
-
-The paid handler splits authenticated multipart bodies with `split_multipart_payment` and verifies through `verify_brc29_payment_source`. Multipart BEEF is decoded in chunks; internalization uses `PaymentPart::encoded_transaction()`.
-`PAYMENT_WORK_LIMIT` selects script work units per input (example: `1000000`); unset or blank means no bound. Zero or malformed values return signed 500 `ERR_SERVER_MISCONFIGURED`. Work declines and the bsv-rs 0.6.0 non-canonical varint, invalid-byte and spend refusals remain payer-side 400; missing mining context is server-side 503.
-`GET /health` (also `/`) returns `status`, `service`, and `build` with `lib_rev`, tracked-file `dirty`, hourly UTC `built_at`, and the three crate versions from Cargo.lock, using bsv-worker-build-info 0.1.0. Build metadata needs no credentials. The Wrangler build command sets `BUILD_HOUR=$(date -u +%Y-%m-%dT%H)` so Cargo refreshes `built_at` each UTC hour; direct cached builds without `BUILD_HOUR` can retain an older timestamp.
-After a refunded storage failure, the D1 claim remains held: request a fresh 402 quote before paying again.
+Built on [bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare) 0.8.3, [bsv-rs](https://crates.io/crates/bsv-rs) 0.9.15 and [worker](https://crates.io/crates/worker) 0.8. The agents at [x402agency.com](https://x402agency.com) run on the same middleware.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0 at your option. See LICENSE-MIT and LICENSE-APACHE.
-
-Contributions are accepted under the same terms.
+Dual-licensed under MIT or Apache-2.0 at your option. See LICENSE-MIT and LICENSE-APACHE. Contributions are accepted under the same terms.

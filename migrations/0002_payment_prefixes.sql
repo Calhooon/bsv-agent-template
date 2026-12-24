@@ -1,0 +1,2 @@
+ALTER TABLE payment_claims ADD COLUMN txid TEXT;
+ALTER TABLE payment_claims ADD COLUMN released INTEGER NOT NULL DEFAULT 0;

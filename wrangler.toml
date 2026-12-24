@@ -2,31 +2,36 @@ name = "bsv-agent-template"
 main = "build/worker/shim.mjs"
 compatibility_date = "2024-01-01"
 
-# Replace with your Cloudflare account ID (find it in the CF dashboard)
+# Your Cloudflare account ID.
 account_id = "your-cloudflare-account-id-here"
 
 [build]
 command = "BUILD_HOUR=$(date -u +%Y-%m-%dT%H) worker-build --release"
 
-# KV namespace for auth sessions.
-# Create one with: npx wrangler kv namespace create AUTH_SESSIONS
-# Then paste the id below.
+# Sessions. Create with: npx wrangler kv namespace create AUTH_SESSIONS
 [[kv_namespaces]]
 binding = "AUTH_SESSIONS"
 id = "your-kv-namespace-id-here"
 
-# Block-header (ChainTracks) service used for SPV checks on incoming payments.
-# Required by bsv-middleware-cloudflare 0.6.2 on bsv-rs 0.6.0.
-# Missing, blank or placeholder services refuse payment with signed 500.
-# Set this to your own header service before you deploy.
-[vars]
-# Script work units per input; unset means no bound.
-PAYMENT_WORK_LIMIT = "1000000"
-CHAINTRACKS_URL = "https://chaintracks.invalid"
-
-# Atomic payment nonce claims. Create your own D1 database and apply
-# the middleware payment_claims schema before deployment.
+# The ledger that lets a payment be taken once. Create with:
+# npx wrangler d1 create payment-claims
+# npx wrangler d1 migrations apply CLAIMS --remote
 [[d1_databases]]
 binding = "CLAIMS"
-database_name = "your-payment-claims-database-name-here"
+database_name = "payment-claims"
 database_id = "your-d1-database-id-here"
+
+# Your block-header (ChainTracks) service, if it is a Worker in your account.
+# Without this binding, CHAINTRACKS_URL below is used.
+# [[services]]
+# binding = "HEADERS"
+# service = "your-header-service-worker-name-here"
+
+[vars]
+# The base URL of your block-header (ChainTracks) service. This placeholder is
+# refused: until you set your own, /paid answers a signed 500 and takes nothing.
+CHAINTRACKS_URL = "https://chaintracks.invalid"
+# Script work units allowed for each payment input; unset means no bound.
+PAYMENT_WORK_LIMIT = "1000000"
+# What the example's /paid route sells.
+PAID_MESSAGE = "Payment received! Hello from bsv-agent-template."

@@ -5,6 +5,11 @@ all-features = true
 db-path = "$CARGO_HOME/advisory-dbs"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# The notice that chrono is unmaintained names no vulnerability and no patched
+# version, and chrono comes only through the worker crate. A vulnerability filed
+# against chrono has its own id and still fails this check. Remove this entry when
+# Cargo.lock no longer carries chrono.
+ignore = [{ id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice: no vulnerability named, reached only through worker 0.8" }]
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-DFS-2016", "Unicode-3.0", "Zlib"]
