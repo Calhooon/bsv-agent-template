@@ -18,7 +18,7 @@ A public template: a Rust Cloudflare Worker that sells work for BSV micropayment
 5. Only a credit serves. A payment the wallet already held when this door first saw it is a 409 and its claim is kept. Any other answer that is not a credit releases this attempt's claim and asks for the same payment again.
 6. Work that fails after a credit refunds the verified amount, once; the claim of a credited payment is never released. A refund that was not sent is told, signed, and logged as `refund_owed`; one that may have been sent is logged as `refund_unconfirmed`, never as owed.
 7. No answer asks a payer who has paid for another payment.
-8. What became of a credited payment can be read from the log: `served`, `refunded`, `refund_owed` or `refund_unconfirmed`. The README's "Settling by hand" gives the step for each event.
+8. What became of a credited payment can be read from the log: `served`, `refunded`, `refund_owed` or `refund_unconfirmed`. The README's "Settling by hand" is one ordered procedure: its last step is safe for every state not named before it, and every step ends.
 
 Each rule has a test in `src/door_tests.rs`. A change to a rule changes its test, the README's table and CHANGELOG.md.
 
