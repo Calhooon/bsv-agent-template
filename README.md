@@ -2,6 +2,8 @@
 
 A Cloudflare Worker, in Rust, that sells work for BSV micropayments. Fork it, replace one function, set a price, deploy: you have a paid API with no accounts and no API keys. Your buyers are people and programs with a BSV wallet.
 
+Who this is for, what it must never fail, and what holds it: [NORTH-STAR.md](NORTH-STAR.md).
+
 What the template does for you:
 
 - **Knows who is asking.** Every request is signed by the caller, every answer to them is signed by you ([BRC-31](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0031.md)).
