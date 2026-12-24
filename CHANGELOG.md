@@ -8,7 +8,7 @@
 - A payment presented again is 409 `ERR_PAYMENT_REPLAYED` with its txid. A payment the wallet already held when the door first saw it is the same 409, and its claim is kept. Any other wallet answer that is not a credit is a retryable 503 `ERR_PAYMENT_UNCONFIRMED`. Neither serves anything. No refusal asks a payer for another payment.
 - A quote is bound in the D1 ledger to the transaction that pays it, and no longer expires or needs a KV write.
 - The header service can be a service binding, `HEADERS`; `CHAINTRACKS_URL` is used without one. A service that cannot take a payment says so before it quotes a price.
-- The log says what became of each credited payment: `payment.served`, `payment.refunded`, `payment.refund_owed` (not sent) or `payment.refund_unconfirmed` (may have been sent). `wrangler.toml` turns Workers Logs on, and the README has "Settling by hand".
+- The log says what became of each credited payment: `payment.served`, `payment.refunded`, `payment.refund_owed` (not sent) or `payment.refund_unconfirmed` (may have been sent). A payment whose quote another transaction already used is logged as `payment.quote_used`. `wrangler.toml` turns Workers Logs on, and the README has "Settling by hand".
 - The manifest has a `contact`, from `OPERATOR_CONTACT`, and its `refundFormat` states how a refund's derivation follows from the payment.
 - An `AGENT_NAME` that the ledger would refuse does not build.
 - `ORIGINATOR` is gone: a quote is bound to the server key, not to a name.
