@@ -48,6 +48,11 @@ python3 brc31_helpers.py pay POST "http://localhost:8787/paid"   # 10 real satos
 
 The payment lands in your agent's own wallet, the one its key opens at the storage server: by default the reference project's public one, named by `STORAGE_URL` in `src/door.rs`. Taking a payment costs nothing there. Each action that spends from your agent's wallet, today a refund, also pays that server a commission: 5,680 satoshis when this template was run there on 2026-12-24, an amount the server sets and may change. It is the second output of the refund's transaction, where anyone can check it.
 
+Your agent pays that commission only under a cap you set, and as shipped none is set. On the default storage server a refund is then not sent: the buyer is told, signed, that it is owed, and your log says what the server asked. You have two ways on:
+
+- Set `STORAGE_CHARGE_CAP` in `wrangler.toml`, in whole satoshis, at or above what the server takes: `"6000"` covers the 5,680 above. It is the most one refund may pay the server, and each refund then pays what the server asks within it.
+- Or name a storage server you run in `STORAGE_URL` ([Sell your own work](#sell-your-own-work)). One that adds no charge needs no cap.
+
 Refunds are paid from that wallet, so put a first balance in it now. For each refund you may owe at once, hold at least 7,300 satoshis and the amount refunded: 7,310 for one refund at the template's price of 10. A refund of 100 took 5,851 in all, from a wallet that held 7,300. A balance that only just covers a refund may be refused, and one in many small coins needs more: each coin spent adds to the network fee. Keep only a working balance in the agent's wallet: enough for the refunds you may owe. While nobody else is buying, set `PAID_ENDPOINT_PRICE` to that sum or more, buy once from yourself with a wallet that holds it, and set your price back. Deployed with the same key, your agent has the same wallet.
 
 **5. Deploy it.** First set your `account_id` in `wrangler.toml`, and `OPERATOR_CONTACT` in `src/lib.rs`: where a buyer reaches you about a payment. It is `contact` in the manifest, and the answers that say to ask you point there.
@@ -65,7 +70,7 @@ npx wrangler deploy
 In `src/lib.rs`:
 
 1. Replace the body of `paid_work`. It runs once the payment is credited. Return `Ok` with what the buyer bought, or `Err` to refund them. Return `Err`, do not panic: a panic ends the request with no answer and no refund.
-2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`. The template's 10 satoshis is a demonstration price: a coin that small costs more to spend than it holds, and each refund costs you the storage server's commission (step 4). Price your work, and choose your storage server, so that what you take is worth moving and covers the refunds you expect.
+2. Set `AGENT_NAME` and `PAID_ENDPOINT_PRICE`. The template's 10 satoshis is a demonstration price: a coin that small costs more to spend than it holds, and each refund costs you the storage server's commission, up to the cap you set (step 4). Price your work, and choose your storage server, so that what you take is worth moving and covers the refunds you expect.
 3. Describe the route in `manifest`, so that clients can discover it.
 
 For another paid route, add a line to the `match` in `main` that calls `door::sell` with its price and its work.
@@ -76,7 +81,7 @@ Quotes do not expire, and a payment is held to the price of the day it arrives. 
 
 The template's price is fixed, and its quote is bound to this agent, not to a request or an amount. If your price depends on the request, keep a record that binds each quote to its request and its price, and hold the payment to that record.
 
-Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee and the server's commission, so keep enough in it (step 4). `STORAGE_URL` can name any wallet storage server that speaks the same protocol: one you run or one you trust. One you can run yourself is [bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare), open source under MIT: a Cloudflare Worker with a D1 database, R2 storage and a KV namespace, its migrations in the repository. What a server takes for itself is its own rule, and on one you run that rule is yours: look before you rely on another's.
+Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. Refunds are paid from your agent's own balance there, with the network fee and, within `STORAGE_CHARGE_CAP`, the server's commission, so keep enough in it (step 4). For a refund the door signs only the refund itself, your wallet's own change, and one charge of the server's within that cap, with the network fee bounded; anything else is not signed, and the refund is owed. `STORAGE_URL` can name any wallet storage server that speaks the same protocol: one you run or one you trust. One you can run yourself is [bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare), open source under MIT: a Cloudflare Worker with a D1 database, R2 storage and a KV namespace, its migrations in the repository. What a server takes for itself is its own rule, and on one you run that rule is yours: look before you rely on another's.
 
 ## Endpoints
 
@@ -105,7 +110,7 @@ Every answer below is signed, and none of them asks a buyer who has paid to pay 
 | 409 `ERR_PAYMENT_REPLAYED` | this payment was already presented | asks you about it, by its txid |
 | 500 `ERR_SERVICE_FAILED_REFUND_ISSUED` | the work failed | takes the refund in `refund` |
 | 500 `ERR_SERVICE_FAILED_REFUND_FAILED` | the work failed and the refund was not paid, or not confirmed, then | claims `owed_sats` from you with this signed answer |
-| 500 `ERR_SERVER_MISCONFIGURED` | your header service, key or work limit is not usable; nothing was taken | sends the same payment once you have fixed it |
+| 500 `ERR_SERVER_MISCONFIGURED` | your header service, key, work limit or storage charge cap is not usable; nothing was taken | sends the same payment once you have fixed it |
 
 ## Settling by hand
 
@@ -120,8 +125,8 @@ Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail:
 | `credited` | your wallet took the payment; the detail is the amount |
 | `served` | the work was done and its answer built; the detail is the amount |
 | `work_failed` | the work returned an error, and the refund starts next; the detail is the error |
-| `refunded` | the refund was sent; the detail is its txid |
-| `refund_owed` | no refund was sent; the detail is the amount and why |
+| `refunded` | the refund was sent; the detail is its txid and what else left your wallet: `fee` (the network fee), `storage_charge` (the storage server's charge and its stated purpose, or 0), and `change` and `change_outputs`, the satoshis that came back and in how many outputs. For a refund found again after the answer to its sending was lost, the charge and the change are one sum, `storage_charge_and_change` |
+| `refund_owed` | no refund was sent; the detail is the amount owed and why. Where the door did not sign what the storage server built, that is the rule it broke: for a charge, its satoshis, its purpose, and your cap or `no cap is set` |
 | `refund_unconfirmed` | the refund may have been sent; the detail is the amount and why |
 | `unconfirmed` | the wallet did not confirm the credit, and nothing was served; the detail is why |
 | `claim_not_released` | after `unconfirmed`: the ledger did not confirm that it freed the claim |
@@ -150,7 +155,7 @@ A row from before migration 0002 has no txid. Look for it by its quote, with `WH
 
 1. **There is a `served` line.** The buyer was answered. If the answer did not reach them, do the work for them again, once, and write it down.
 2. **There is a `refunded` line.** If the buyer does not have the refund, ask for its receipt (below) and send it. On an error, ask again later. If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the refund may still be on its way.
-3. **There is a `refund_owed` line.** The door sent no refund and will not send one; on the default storage server the likely cause is a wallet that held less than the refund, the commission and the network fee (step 4 of [the first paid call](#from-fork-to-a-first-paid-call)). Once the payment is mined, pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
+3. **There is a `refund_owed` line.** The door sent no refund and will not send one. The line says why. On the default storage server the likely causes are a charge above `STORAGE_CHARGE_CAP` or with no cap set, and a wallet that held less than the refund, the commission and the network fee; [step 4 of the first paid call](#from-fork-to-a-first-paid-call) settles both for the refunds to come, not for this one. If the line says that the action was not aborted, the coins it would have spent may stay held until the storage server releases them. Once the payment is mined, pay the amount the detail begins with to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
 4. **There is an `already_held` line.** Find what else takes payments with this key, and what it did with this one. Only if nothing served or refunded it, and once it is mined, refund the amount of its first output once, by hand, and write it down.
 5. **The ledger's `released` is 1, whether or not a line was kept.** The wallet did not confirm the credit, nothing was served, and the door freed the claim. Have the buyer present the same payment again. If it is then refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If it ends here again, the detail of `unconfirmed` says what to fix; then, once a block explorer shows the payment mined, have them present it again. If it still ends here a day after the payment was mined, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the door can still take this payment.
 6. **There is a `quote_used` line, or there is no row for this txid and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later.
@@ -190,7 +195,7 @@ The runner comes with `wasm-bindgen-cli`, at the version of `wasm-bindgen` in Ca
 | `src/health.rs`, `build.rs` | what `/health` says about the build |
 | `migrations/` | the ledger that lets a payment be taken once |
 
-Built on [bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare) 0.8.4, [bsv-rs](https://crates.io/crates/bsv-rs) 0.9.15 and [worker](https://crates.io/crates/worker) 0.8. The agents at [x402agency.com](https://x402agency.com) run on the same middleware.
+Built on [bsv-middleware-cloudflare](https://crates.io/crates/bsv-middleware-cloudflare) 0.8.5, [bsv-rs](https://crates.io/crates/bsv-rs) 0.9.15 and [worker](https://crates.io/crates/worker) 0.8. The agents at [x402agency.com](https://x402agency.com) run on the same middleware.
 
 ## License
 

@@ -17,8 +17,8 @@ use bsv_middleware_cloudflare::{
     middleware::payment::payment_headers,
     payment_work_limit,
     refund::{
-        issue_refund_with_derivation, recover_refund_by_derivation, refund_derivation,
-        PaymentOutpoint, RefundError, RefundInfo,
+        issue_refund_with_options, recover_refund_by_derivation, refund_derivation,
+        PaymentOutpoint, RefundError, RefundInfo, RefundOptions, RefundSpend,
     },
     split_multipart_payment,
     types::BsvPayment,
@@ -31,7 +31,10 @@ use bsv_sdk::primitives::{from_base64, PrivateKey};
 use bsv_sdk::wallet::ProtoWallet;
 use serde_json::{json, Value};
 use std::future::Future;
-use worker::{Env, Request};
+use worker::{
+    js_sys::{Reflect, JSON},
+    Env, Request,
+};
 
 use crate::AGENT_NAME;
 
@@ -105,6 +108,10 @@ where
         Ok(limit) => limit,
         Err(err) => return refusal(&err),
     };
+    let charge_cap = match storage_charge_cap(setting(env, "STORAGE_CHARGE_CAP").as_deref()) {
+        Ok(cap) => cap,
+        Err(answer) => return answer,
+    };
     let claims = match env.d1("CLAIMS") {
         Ok(claims) => claims,
         Err(err) => return ledger_unavailable(&err.to_string()),
@@ -116,9 +123,39 @@ where
         work_limit,
         headers,
         claims: D1PrefixStore(&claims),
-        wallet: StorageWallet { key },
+        wallet: StorageWallet { key, charge_cap },
     };
     door.sell(payment, || work(body)).await
+}
+
+/// The variable `name` of `wrangler.toml` as text, written there with quotes or
+/// without: what is set is never read as absent.
+fn setting(env: &Env, name: &str) -> Option<String> {
+    let value = Reflect::get(env, &name.into()).ok()?;
+    if value.is_undefined() {
+        return None;
+    }
+    let text = value.as_string().or_else(|| {
+        let written = JSON::stringify(&value).ok()?;
+        written.as_string()
+    });
+    Some(text.unwrap_or_else(|| "not text".into()))
+}
+
+/// The most satoshis of the storage server's own charge that one refund may
+/// pay. Absent or blank is no cap: a charge is refused.
+fn storage_charge_cap(value: Option<&str>) -> Result<Option<u64>, Answer> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let digits = value.bytes().all(|byte| byte.is_ascii_digit());
+    match value.parse() {
+        Ok(cap) if digits => Ok(Some(cap)),
+        _ => Err(misconfigured(&format!(
+            "STORAGE_CHARGE_CAP is {value:?}, not a whole number of satoshis"
+        ))),
+    }
 }
 
 /// A BRC-29 payment as the buyer sent it; `transaction` is its Atomic BEEF.
@@ -178,12 +215,18 @@ impl Payment {
 /// The agent's wallet: the two calls that move coins.
 trait Wallet {
     async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError>;
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<RefundInfo, RefundError>;
+    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError>;
 }
+
+/// A refund's receipt and what else it spent, where the send's own answer said.
+type Refunded = (RefundInfo, Option<RefundSpend>);
 
 /// The wallet at [`STORAGE_URL`], opened with the agent's key.
 struct StorageWallet<'a> {
     key: &'a str,
+    /// The most satoshis of the storage server's own charge that one refund may
+    /// pay. With none, a charge is refused.
+    charge_cap: Option<u64>,
 }
 
 impl Wallet for StorageWallet<'_> {
@@ -214,31 +257,39 @@ impl Wallet for StorageWallet<'_> {
             .await
     }
 
-    /// Pays the buyer from the agent's coins. The refund's derivation follows
+    /// Pays the buyer from the agent's coins. The client signs the refund, the
+    /// wallet's own change, and one charge of the storage server's within
+    /// `charge_cap`: nothing else. The refund's derivation follows
     /// from the payment alone, so its receipt can be rebuilt when the answer to
     /// the send is lost.
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<RefundInfo, RefundError> {
+    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
         let (prefix, suffix) = refund_derivation(&PaymentOutpoint {
             txid: paid.txid.clone(),
             vout: PAID_OUTPUT,
         });
         let url = Some(STORAGE_URL);
-        let sent = issue_refund_with_derivation(
+        let mut options = RefundOptions::new();
+        if let Some(cap) = self.charge_cap {
+            options = options.with_storage_charge_cap(cap);
+        }
+        let sent = issue_refund_with_options(
             self.key,
             buyer,
             paid.satoshis,
             "Refund: the service failed",
-            AGENT_NAME,
             url,
             &prefix,
             &suffix,
+            &options,
         )
         .await;
-        let Err(RefundError::ProcessAction(why)) = sent else {
-            return sent;
+        let why = match sent {
+            Ok(sent) => return Ok((sent.refund, Some(sent.spend))),
+            Err(RefundError::ProcessAction(why)) => why,
+            Err(err) => return Err(err),
         };
         match recover_refund_by_derivation(self.key, buyer, &prefix, &suffix, url).await {
-            Ok(Some(receipt)) => Ok(receipt),
+            Ok(Some(receipt)) => Ok((receipt, None)),
             _ => Err(RefundError::ProcessAction(why)),
         }
     }
@@ -407,8 +458,9 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
     /// never released after a credit, so this runs once for a payment.
     async fn give_back(&self, paid: &VerifiedPayment) -> Answer {
         let err = match self.wallet.refund(self.buyer, paid).await {
-            Ok(refund) => {
-                self.log("refunded", &paid.txid, &refund.txid);
+            Ok((refund, spend)) => {
+                let beside = beside(&refund, spend.as_ref());
+                self.log("refunded", &paid.txid, &format!("{} {beside}", refund.txid));
                 let mut answer = Answer::error(
                     500,
                     "ERR_SERVICE_FAILED_REFUND_ISSUED",
@@ -444,7 +496,7 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
         self.log(
             event,
             &paid.txid,
-            &format!("{} satoshis: {err}", paid.satoshis),
+            &format!("{} satoshis: {}", paid.satoshis, not_refunded(&err)),
         );
         let mut answer = Answer::error(
             500,
@@ -464,6 +516,43 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             self.buyer
         ));
     }
+}
+
+/// What left the wallet beside a refund, for the log. A receipt that was
+/// recovered does not tell the storage server's charge from the change.
+fn beside(refund: &RefundInfo, spend: Option<&RefundSpend>) -> String {
+    if let Some(spend) = spend {
+        let charge = match &spend.charge {
+            Some(charge) => format!("{} ({:?})", charge.satoshis, charge.purpose),
+            None => "0".into(),
+        };
+        return format!(
+            "fee={} storage_charge={charge} change={} change_outputs={}",
+            spend.fee,
+            spend.change,
+            spend.change_outputs.len()
+        );
+    }
+    match refund.beside_refund() {
+        Some(read) => format!(
+            "fee={} storage_charge_and_change={}",
+            read.fee, read.other_outputs
+        ),
+        None => "fee, storage charge and change not known".into(),
+    }
+}
+
+/// Why a refund was not made, for the log: the rule, where the client did not
+/// sign what the storage server built.
+fn not_refunded(err: &RefundError) -> String {
+    let Some(refused) = err.refused_action() else {
+        return err.to_string();
+    };
+    let aborted = match refused.abort_error {
+        None => "the action was aborted".into(),
+        Some(why) => format!("the action was not aborted: {why:?}"),
+    };
+    format!("{}; nothing was signed, and {aborted}", refused.rule)
 }
 
 fn served(paid: &VerifiedPayment, result: Value) -> Answer {
@@ -513,10 +602,7 @@ fn refusal(err: &PaymentVerifyError) -> Answer {
         PaymentVerifyError::NoHeaderService
         | PaymentVerifyError::BadWorkLimit { .. }
         | PaymentVerifyError::KeyDerivation(_)
-        | PaymentVerifyError::Source(_) => {
-            log(&format!("payment.misconfigured {err}"));
-            answer("This service is not set up to take payments: its operator has to fix it. Nothing was taken. If you have paid, present the same payment again once it is fixed; do not pay again.".into())
-        }
+        | PaymentVerifyError::Source(_) => misconfigured(&err.to_string()),
         PaymentVerifyError::Unverifiable { reason } if reason.is_server_side() => {
             log(&format!("payment.header_service {reason}"));
             answer("The payment could not be checked against block headers just now. Nothing was taken and the price stands. Present the same payment again shortly; do not pay again.".into())
@@ -528,6 +614,16 @@ fn refusal(err: &PaymentVerifyError) -> Answer {
             answer(format!("{err}. Nothing was taken. {ASK_OPERATOR}"))
         }
     }
+}
+
+/// This service's own fault: a setting it cannot take a payment with.
+fn misconfigured(why: &str) -> Answer {
+    log(&format!("payment.misconfigured {why}"));
+    Answer::error(
+        500,
+        "ERR_SERVER_MISCONFIGURED",
+        "This service is not set up to take payments: its operator has to fix it. Nothing was taken. If you have paid, present the same payment again once it is fixed; do not pay again.",
+    )
 }
 
 const ASK_OPERATOR: &str = "Do not pay again on this answer: keep this payment, with its derivation prefix and suffix, and ask the operator of this service (`contact` in its manifest).";

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.5 line - 2026-12-24
+
+- Move to adapter 0.8.5 and core 0.5.4; bsv-rs 0.9.15 and the other locked dependencies are unchanged.
+- CHANGE OF BEHAVIOUR: a storage server's own charge on a refund is paid only within `STORAGE_CHARGE_CAP`, a new variable in `wrangler.toml`: the most satoshis one refund may pay it. Absent or blank is no cap, as shipped: a refund the server adds a charge to is not sent, and the buyer is told, signed, that it is owed. A value that is not a whole number of satoshis is a signed 500 `ERR_SERVER_MISCONFIGURED`, before a price is quoted.
+- A refund is signed when its outputs are the refund asked, change to a script the client derives itself, and one charge within the cap, and its network fee is within the adapter's bound. Any other action is aborted at the storage server and nothing is sent.
+- The `payment.refunded` line says what left the wallet beside the refund: the network fee, the storage server's charge with its purpose, and the change. The `payment.refund_owed` line names the rule that an unsigned refund did not keep, and whether its action was aborted. What a buyer is told does not change.
+- A refund, and the recovery of its receipt, read the storage server's answers once their signature verifies.
+- From the adapter: a call to your header service ends within 10 seconds, after which the payment is not judged and nothing is taken; and a sign-in header or handshake past the adapter's size bounds is a 400 `ERR_AUTH_MALFORMED`.
+
+Upgrading a fork: take the new `Cargo.toml`, `Cargo.lock` and `src/door.rs`, and add `STORAGE_CHARGE_CAP` to `[vars]` in your `wrangler.toml`. On the default storage server set it at or above what that server takes (the README's step 4), or refunds are owed and not sent.
+
 ## 0.8.4 line - 2026-12-24
 
 - Move to adapter 0.8.4 and core 0.5.3; bsv-rs 0.9.15 and the other locked dependencies are unchanged.

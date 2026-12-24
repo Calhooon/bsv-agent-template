@@ -4,7 +4,9 @@
 use super::*;
 use bsv_middleware_cloudflare::{
     core::{store::MemoryStore, MerkleRoot, ServiceError},
-    expected_brc29_locking_script, ErrorAnswer, UrlHeaderService,
+    expected_brc29_locking_script,
+    refund::{RefusedAction, RefusedRule},
+    ErrorAnswer, UrlHeaderService,
 };
 use bsv_sdk::primitives::{sha256, sha256d, to_base64};
 use bsv_sdk::script::{LockingScript, UnlockingScript};
@@ -18,11 +20,20 @@ thread_local! {
     pub(super) static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The events logged for one payment, in order. Every line names the buyer.
-fn events(shop: &Shop, payment: &Payment) -> Vec<String> {
+/// The events logged for one payment, each with its detail, in order. Every line
+/// names the buyer.
+fn lines(shop: &Shop, payment: &Payment) -> Vec<(String, String)> {
     let named = format!(" txid={} buyer={} ", payment.txid(), shop.buyer);
-    let event = |line: &String| Some(line.split_once(&named)?.0.to_string());
-    LOGGED.with_borrow(|lines| lines.iter().filter_map(event).collect())
+    let split = |line: &String| {
+        let (event, detail) = line.split_once(&named)?;
+        Some((event.to_string(), detail.to_string()))
+    };
+    LOGGED.with_borrow(|lines| lines.iter().filter_map(split).collect())
+}
+
+fn events(shop: &Shop, payment: &Payment) -> Vec<String> {
+    let lines = lines(shop, payment).into_iter();
+    lines.map(|(event, _)| event).collect()
 }
 
 const PRICE: u64 = 100;
@@ -71,22 +82,21 @@ impl Wallet for FakeWallet {
         })
     }
 
-    async fn refund(
-        &self,
-        _buyer: &str,
-        paid: &VerifiedPayment,
-    ) -> Result<RefundInfo, RefundError> {
+    async fn refund(&self, _buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
         self.refunds.borrow_mut().push(paid.satoshis);
         match self.refund_fails.take() {
             Some(err) => Err(err),
-            None => Ok(RefundInfo {
-                transaction: "refund-beef".into(),
-                derivation_prefix: "refund-prefix".into(),
-                derivation_suffix: "refund-suffix".into(),
-                sender_identity_key: "server".into(),
-                satoshis: paid.satoshis,
-                txid: "refund-txid".into(),
-            }),
+            None => {
+                let receipt = RefundInfo {
+                    transaction: "refund-beef".into(),
+                    derivation_prefix: "refund-prefix".into(),
+                    derivation_suffix: "refund-suffix".into(),
+                    sender_identity_key: "server".into(),
+                    satoshis: paid.satoshis,
+                    txid: "refund-txid".into(),
+                };
+                Ok((receipt, None))
+            }
         }
     }
 }
@@ -177,7 +187,7 @@ impl Wallet for &FakeWallet {
     async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError> {
         (**self).take(buyer, payment).await
     }
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<RefundInfo, RefundError> {
+    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
         (**self).refund(buyer, paid).await
     }
 }
@@ -480,6 +490,7 @@ fn a_service_that_is_not_set_up_answers_its_own_fault() {
         open("not a key").err().unwrap(),
         PaymentVerifyError::Source("closed".into()),
     ] {
+        assert_eq!(err.response_class(), (500, "ERR_SERVER_MISCONFIGURED"));
         assert_eq!(refused(&refusal(&err)), is(500, "ERR_SERVER_MISCONFIGURED"));
     }
 }
@@ -672,6 +683,86 @@ async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
     }
 }
 
+/// The client's own refusal of an action the storage server built.
+fn not_signed(rule: RefusedRule, abort_error: Option<&str>) -> RefundError {
+    let refused = json!({"rule": rule, "abort_error": abort_error});
+    serde_json::from_value::<RefusedAction>(refused)
+        .unwrap()
+        .into()
+}
+
+#[tokio::test]
+async fn a_refund_that_was_not_signed_is_owed_and_its_line_names_the_rule() {
+    let coin = coin(OP_TRUE);
+    let charge = |cap| RefusedRule::Charge {
+        satoshis: 5_680,
+        purpose: "storage-commission".into(),
+        cap,
+    };
+    let fee = RefusedRule::Fee {
+        satoshis: 900,
+        bound: 113,
+    };
+    let aborted = "nothing was signed, and the action was aborted";
+    for (err, why) in [
+        (
+            not_signed(charge(None), None),
+            format!("the storage server asks a charge of 5680 satoshis (\"storage-commission\"), and no cap is set; {aborted}"),
+        ),
+        (
+            not_signed(charge(Some(5_000)), None),
+            format!("the storage server asks a charge of 5680 satoshis (\"storage-commission\"), above the cap of 5000; {aborted}"),
+        ),
+        (
+            not_signed(fee, Some("no\nanswer")),
+            "the fee is 900 satoshis, above the bound of 113; nothing was signed, and the action was not aborted: \"no\\nanswer\"".into(),
+        ),
+    ] {
+        let shop = Shop::new(&coin);
+        let payment = shop.payment(&[&coin], 137).await;
+        shop.wallet.refund_fails.replace(Some(err));
+        let answer = shop.sell(Some(payment.again()), Err("failed".into())).await;
+        assert_eq!(
+            refused(&answer),
+            is(500, "ERR_SERVICE_FAILED_REFUND_FAILED")
+        );
+        assert_eq!(answer.body["owed_sats"], 137);
+        assert!(!answer.body.to_string().contains("charge"), "{answer:?}");
+        let last = lines(&shop, &payment).pop().unwrap();
+        assert_eq!(
+            last,
+            ("payment.refund_owed".into(), format!("137 satoshis: {why}"))
+        );
+    }
+}
+
+#[test]
+fn a_storage_charge_cap_is_a_whole_number_of_satoshis_or_none() {
+    let shipped = include_str!("../wrangler.toml");
+    assert!(shipped.contains("\nSTORAGE_CHARGE_CAP = \"\"\n"));
+    for none in [None, Some(""), Some("  ")] {
+        assert_eq!(storage_charge_cap(none).unwrap(), None);
+    }
+    for (set, cap) in [("6000", 6_000), (" 6000 ", 6_000), ("0", 0)] {
+        assert_eq!(storage_charge_cap(Some(set)).unwrap(), Some(cap));
+    }
+    for wrong in [
+        "6,000",
+        "5.5",
+        "-1",
+        "+1",
+        "6000 sats",
+        "18446744073709551616",
+    ] {
+        let answer = storage_charge_cap(Some(wrong)).unwrap_err();
+        assert_eq!(refused(&answer), is(500, "ERR_SERVER_MISCONFIGURED"));
+        let line = format!(
+            "payment.misconfigured STORAGE_CHARGE_CAP is {wrong:?}, not a whole number of satoshis"
+        );
+        LOGGED.with_borrow(|lines| assert_eq!(lines.last(), Some(&line)));
+    }
+}
+
 #[test]
 fn the_manifest_describes_the_refund_derivation_the_door_uses() {
     let txid = "ab".repeat(32);
@@ -695,8 +786,16 @@ fn the_manifest_describes_the_refund_derivation_the_door_uses() {
 mod signed {
     use super::*;
     use bsv_middleware_cloudflare::middleware::AuthSession;
+    use bsv_middleware_cloudflare::{
+        core::{auth::build_initial_response, SessionBinding},
+        middleware::sign_json_response,
+    };
+    use std::rc::Rc;
     use wasm_bindgen_test::wasm_bindgen_test;
-    use worker::{Headers as HttpHeaders, Method, RequestInit};
+    use worker::js_sys::{global, Object, Promise, Reflect};
+    use worker::wasm_bindgen::{prelude::Closure, JsCast, JsValue};
+    use worker::wasm_bindgen_futures::future_to_promise;
+    use worker::{web_sys, Headers as HttpHeaders, Method, RequestInit, Response};
 
     // (g), points 3 and 4
     #[wasm_bindgen_test]
@@ -783,5 +882,311 @@ mod signed {
             let answer = answer.err().unwrap();
             assert_eq!(refused(&answer), is(400, "ERR_MALFORMED_PAYMENT"));
         }
+    }
+
+    /// A stand-in for the storage server at `STORAGE_URL`: the adapter's own
+    /// client calls it, and each of its answers is signed. The agent's wallet
+    /// there holds one coin of 10,000 satoshis, and a refund built there pays a
+    /// fee of 23 and `charge`.
+    #[derive(Default)]
+    struct Storage {
+        charge: u64,
+        loses_the_answer: bool,
+        peer: RefCell<(String, String)>,
+        calls: RefCell<Vec<String>>,
+        labels: RefCell<Value>,
+        sent: RefCell<Vec<Transaction>>,
+    }
+
+    impl Storage {
+        /// Answers every `fetch` from here on.
+        fn serve(self) -> Rc<Self> {
+            let storage = Rc::new(self);
+            let serving = storage.clone();
+            let fetch = Closure::<dyn Fn(web_sys::Request) -> Promise>::new(move |request| {
+                let storage = serving.clone();
+                future_to_promise(async move {
+                    let response = storage.answer(Request::from(request)).await;
+                    Ok(web_sys::Response::from(response).into())
+                })
+            });
+            Reflect::set(&global(), &"fetch".into(), &fetch.into_js_value()).unwrap();
+            storage
+        }
+
+        /// The coin the agent's wallet holds: one the buyer paid it.
+        fn coin() -> Transaction {
+            let buyer = key(2).public_key().to_hex();
+            let lock = expected_brc29_locking_script(&key(1).to_hex(), &buyer, "Y29pbg==", "MQ==");
+            coin(&LockingScript::from_hex(&lock.unwrap()).unwrap().to_binary())
+        }
+
+        async fn answer(&self, mut request: Request) -> Response {
+            assert!(request.url().unwrap().as_str().starts_with(STORAGE_URL));
+            let asked: Value = request.json().await.unwrap();
+            let text = |value: &Value| value.as_str().unwrap().to_string();
+            let session_nonce = to_base64(&[9; 32]);
+            if request.path() == "/.well-known/auth" {
+                let peer = (text(&asked["initialNonce"]), text(&asked["identityKey"]));
+                let session =
+                    SessionBinding::new(session_nonce, peer.1.clone(), Some(peer.0.clone()));
+                self.peer.replace(peer);
+                let wallet = ProtoWallet::new(Some(key(9)));
+                let answer = build_initial_response(&wallet, &session, None).unwrap();
+                return Response::from_json(&answer).unwrap();
+            }
+            let method = text(&asked["method"]);
+            self.calls.borrow_mut().push(method.clone());
+            let args = &asked["params"][1];
+            let result = match method.as_str() {
+                "findOrInsertUser" => json!({"userId": 1}),
+                "internalizeAction" => json!({"accepted": true}),
+                "createAction" => self.build(args),
+                "abortAction" => json!({"aborted": args["reference"] == "ref"}),
+                "processAction" => {
+                    let raw: Vec<u8> = serde_json::from_value(args["rawTx"].clone()).unwrap();
+                    let sent = Transaction::from_binary(&raw).unwrap();
+                    self.sent.borrow_mut().push(sent);
+                    if self.loses_the_answer {
+                        return Response::error("the answer was lost", 502).unwrap();
+                    }
+                    json!({"sendWithResults": []})
+                }
+                "listActions" => self.list(args),
+                "getBeefForTxid" => self.serve_transaction(&text(&args["txid"])),
+                _ => json!({}),
+            };
+            let id = request.headers().get("x-bsv-auth-request-id").unwrap();
+            let (peer_nonce, peer_identity_key) = self.peer.borrow().clone();
+            let session = AuthSession {
+                server_private_key: key(9).to_hex(),
+                session_nonce,
+                peer_nonce: Some(peer_nonce),
+                peer_identity_key,
+                request_id: from_base64(&id.unwrap()).unwrap().try_into().unwrap(),
+            };
+            let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+            sign_json_response(&answer, 200, &[], &session).unwrap()
+        }
+
+        /// The action for the one output asked.
+        fn build(&self, args: &Value) -> Value {
+            self.labels.replace(args["labels"].clone());
+            let coin = Self::coin();
+            let mut beef = Beef::new();
+            let bump = beef.merge_bump(Self::proof(&coin));
+            beef.merge_raw_tx(coin.to_binary(), Some(bump)).unwrap();
+            let asked = &args["outputs"][0];
+            let change = 10_000 - asked["satoshis"].as_u64().unwrap() - 23 - self.charge;
+            let mut outputs = vec![
+                json!({"vout": 0, "satoshis": asked["satoshis"], "lockingScript": asked["lockingScript"], "providedBy": "you"}),
+                json!({"vout": 1, "satoshis": change, "lockingScript": "", "providedBy": "storage", "purpose": "change", "derivationSuffix": "Y2hhbmdl"}),
+            ];
+            if self.charge > 0 {
+                outputs.push(json!({"vout": 2, "satoshis": self.charge, "lockingScript": "51", "providedBy": "storage", "purpose": "storage-commission"}));
+            }
+            json!({
+                "reference": "ref",
+                "version": 1,
+                "lockTime": 0,
+                "derivationPrefix": "c2VydmVy",
+                "inputs": [{
+                    "vin": 0,
+                    "sourceTxid": coin.txid().to_string(),
+                    "sourceVout": 0,
+                    "sourceSatoshis": 10_000,
+                    "sourceLockingScript": coin.outputs()[0].locking_script.to_hex(),
+                    "unlockingScriptLength": 106,
+                    "providedBy": "storage",
+                    "type": "P2PKH",
+                    "derivationPrefix": "Y29pbg==",
+                    "derivationSuffix": "MQ==",
+                    "senderIdentityKey": key(2).public_key().to_hex()
+                }],
+                "outputs": outputs,
+                "inputBeef": beef.to_binary().unwrap()
+            })
+        }
+
+        fn proof(coin: &Transaction) -> MerklePath {
+            let leaf = MerklePathLeaf::new_txid(0, coin.txid());
+            MerklePath::new(PROVEN_AT, vec![vec![leaf]]).unwrap()
+        }
+
+        /// What was sent, under the label it was created with alone: none failed.
+        fn list(&self, args: &Value) -> Value {
+            let sent = self.sent.borrow();
+            let sent = sent
+                .iter()
+                .filter(|_| args["labels"] == *self.labels.borrow());
+            let actions: Vec<_> = sent
+                .map(|tx| {
+                    let first = &tx.outputs()[0];
+                    json!({"txid": tx.txid().to_string(), "status": "unproven", "outputs": [{
+                        "outputIndex": 0,
+                        "satoshis": first.satoshis,
+                        "lockingScript": first.locking_script.to_hex()
+                    }]})
+                })
+                .collect();
+            json!({"totalActions": actions.len(), "actions": actions})
+        }
+
+        fn serve_transaction(&self, txid: &str) -> Value {
+            let coin = Self::coin();
+            if coin.txid() == *txid {
+                return json!({"rawTx": coin.to_hex(), "merklePath": Self::proof(&coin).to_hex().unwrap()});
+            }
+            let sent = self.sent.borrow();
+            let found = sent.iter().find(|tx| tx.txid() == *txid);
+            found.map_or(Value::Null, |tx| json!({"rawTx": tx.to_hex()}))
+        }
+
+        fn asked(&self, method: &str) -> usize {
+            let calls = self.calls.borrow();
+            calls.iter().filter(|call| *call == method).count()
+        }
+    }
+
+    /// Pays 137 satoshis for work that fails, at a door whose wallet is the one
+    /// it ships with, `STORAGE_CHARGE_CAP` being `cap`; then presents the payment
+    /// again. The first answer, and its last line in the log.
+    async fn refund_at(storage: &Storage, cap: &str) -> (Answer, (String, String)) {
+        let coin = coin(OP_TRUE);
+        let shop = Shop::new(&coin);
+        let payment = shop.payment(&[&coin], 137).await;
+        let door = Door {
+            key: &shop.key,
+            buyer: &shop.buyer,
+            price: PRICE,
+            work_limit: None,
+            headers: &shop.headers,
+            claims: Claims(&shop.claims),
+            wallet: StorageWallet {
+                key: &shop.key,
+                charge_cap: storage_charge_cap(Some(cap)).unwrap(),
+            },
+        };
+        let failed = || async { Err("failed".to_string()) };
+        let answer = door.sell(Some(payment.again()), failed).await;
+        let last = lines(&shop, &payment).pop().unwrap();
+        let again = door.sell(Some(payment.again()), failed).await;
+        assert_eq!(refused(&again), is(409, "ERR_PAYMENT_REPLAYED"));
+        assert_eq!(storage.asked("createAction"), 1);
+        (answer, last)
+    }
+
+    /// The buyer holds the whole payment in output 0 of the one refund sent.
+    fn refunded_whole(storage: &Storage, answer: &Answer) -> String {
+        assert_eq!(answer.body["code"], "ERR_SERVICE_FAILED_REFUND_ISSUED");
+        let refund = &answer.body["refund"];
+        let half = |name: &str| refund[name].as_str().unwrap().to_string();
+        let lock = expected_brc29_locking_script(
+            &key(2).to_hex(),
+            &key(1).public_key().to_hex(),
+            &half("derivationPrefix"),
+            &half("derivationSuffix"),
+        );
+        let sent = storage.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        let first = &sent[0].outputs()[0];
+        assert_eq!(first.satoshis, Some(137));
+        assert_eq!(first.locking_script.to_hex(), lock.unwrap());
+        assert_eq!(refund["satoshis"], 137);
+        assert_eq!(half("txid"), sent[0].txid().to_string());
+        half("txid")
+    }
+
+    fn owed_and_not_signed(storage: &Storage, answer: &Answer) {
+        assert_eq!(refused(answer), is(500, "ERR_SERVICE_FAILED_REFUND_FAILED"));
+        assert_eq!(answer.body["owed_sats"], 137);
+        assert!(storage.sent.borrow().is_empty());
+        assert_eq!(storage.asked("abortAction"), 1);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_refund_with_no_storage_charge_is_sent_once_with_no_cap_set() {
+        let storage = Storage::default().serve();
+        let (answer, line) = refund_at(&storage, "").await;
+        let txid = refunded_whole(&storage, &answer);
+        let left = format!("{txid} fee=23 storage_charge=0 change=9840 change_outputs=1");
+        assert_eq!(line, ("payment.refunded".into(), left));
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_storage_charge_within_the_cap_is_paid_once_and_logged() {
+        let charge = 5_680;
+        let storage = Storage {
+            charge,
+            ..Default::default()
+        };
+        let storage = storage.serve();
+        let (answer, line) = refund_at(&storage, "6000").await;
+        let txid = refunded_whole(&storage, &answer);
+        let left = format!("{txid} fee=23 storage_charge=5680 (\"storage-commission\") change=4160 change_outputs=1");
+        assert_eq!(line, ("payment.refunded".into(), left));
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_storage_charge_with_no_cap_or_above_it_is_not_signed_and_the_refund_is_owed() {
+        for (cap, words) in [("", "and no cap is set"), ("5000", "above the cap of 5000")] {
+            let charge = 5_680;
+            let storage = Storage {
+                charge,
+                ..Default::default()
+            };
+            let storage = storage.serve();
+            let (answer, line) = refund_at(&storage, cap).await;
+            owed_and_not_signed(&storage, &answer);
+            let why = format!("137 satoshis: the storage server asks a charge of 5680 satoshis (\"storage-commission\"), {words}; nothing was signed, and the action was aborted");
+            assert_eq!(line, ("payment.refund_owed".into(), why));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_refund_whose_answer_was_lost_is_recovered_by_its_derivation() {
+        let storage = Storage {
+            charge: 5_680,
+            loses_the_answer: true,
+            ..Default::default()
+        };
+        let storage = storage.serve();
+        let (answer, line) = refund_at(&storage, "6000").await;
+        assert!(storage.asked("listActions") > 0);
+        let txid = refunded_whole(&storage, &answer);
+        let left = format!("{txid} fee=23 storage_charge_and_change=9840");
+        assert_eq!(line, ("payment.refunded".into(), left));
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_storage_charge_cap_is_read_before_a_price_is_quoted() {
+        for (cap, status, code) in [
+            (JsValue::UNDEFINED, 503, "ERR_PAYMENT_UNAVAILABLE"),
+            ("".into(), 503, "ERR_PAYMENT_UNAVAILABLE"),
+            (6_000.into(), 503, "ERR_PAYMENT_UNAVAILABLE"),
+            ("6000".into(), 503, "ERR_PAYMENT_UNAVAILABLE"),
+            ("6000 sats".into(), 500, "ERR_SERVER_MISCONFIGURED"),
+            (5.5.into(), 500, "ERR_SERVER_MISCONFIGURED"),
+            (true.into(), 500, "ERR_SERVER_MISCONFIGURED"),
+        ] {
+            // No ledger is bound: a door that read its cap answers that next.
+            let env = Object::new();
+            Reflect::set(
+                &env,
+                &"CHAINTRACKS_URL".into(),
+                &"https://headers.example".into(),
+            )
+            .unwrap();
+            Reflect::set(&env, &"STORAGE_CHARGE_CAP".into(), &cap).unwrap();
+            let env: Env = env.unchecked_into();
+            let (key, buyer) = (key(1).to_hex(), key(2).public_key().to_hex());
+            let work = |_| async { Ok(Value::Null) };
+            let answer = super::sell(&request(&[]), vec![], &env, &key, &buyer, PRICE, work).await;
+            assert_eq!(refused(&answer), is(status, code), "{cap:?}");
+        }
+        let env = Object::new();
+        Reflect::set(&env, &"STORAGE_CHARGE_CAP".into(), &6_000.into()).unwrap();
+        let read = setting(env.unchecked_ref(), "STORAGE_CHARGE_CAP");
+        assert_eq!(read.as_deref(), Some("6000"));
     }
 }
