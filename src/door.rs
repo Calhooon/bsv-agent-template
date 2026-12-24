@@ -1,0 +1,574 @@
+//! The paid door: one payment, checked, taken once, then served or refunded.
+//!
+//! [`sell`] is all a paid route calls. In order:
+//!
+//! 1. no payment: a 402 naming the price;
+//! 2. the payment is verified against block headers, scripts run, before
+//!    anything is taken;
+//! 3. it is claimed in D1, bound to its quote for good;
+//! 4. the wallet is asked to credit it, and only a credit goes further;
+//! 5. your work runs, and is answered or refunded.
+//!
+//! A payment sent here is always answered as that payment: no refusal asks for
+//! another one.
+
+use bsv_middleware_cloudflare::{
+    core::{node_word, SliceSource},
+    middleware::payment::payment_headers,
+    payment_work_limit,
+    refund::{
+        issue_refund_with_derivation, recover_refund_by_derivation, refund_derivation,
+        PaymentOutpoint, RefundError, RefundInfo,
+    },
+    split_multipart_payment,
+    types::BsvPayment,
+    verify_brc29_payment_source_with_header_service, AuthCloudflareError, D1PrefixStore,
+    HeaderService, HostHeaderService, PaymentPrefixStore, PaymentVerifyError, PrefixClaim,
+    PrefixTake, StorageCallError, UnverifiableReason, VerifiedPayment, WorkerStorageClient,
+};
+use bsv_sdk::auth::utils::{create_nonce, verify_nonce};
+use bsv_sdk::primitives::{from_base64, PrivateKey};
+use bsv_sdk::wallet::ProtoWallet;
+use serde_json::{json, Value};
+use std::future::Future;
+use worker::{Env, Request};
+
+use crate::AGENT_NAME;
+
+/// The wallet storage server that holds this agent's coins.
+const STORAGE_URL: &str = WorkerStorageClient::MAINNET_URL;
+
+/// The output of a payment that pays this agent.
+const PAID_OUTPUT: u32 = 0;
+
+/// What a handler answers. `main` signs it: a handler never builds a response.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Answer {
+    pub fn ok(body: Value) -> Self {
+        Self {
+            status: 200,
+            body,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn error(status: u16, code: &str, description: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: json!({"status": "error", "code": code, "description": description.into()}),
+            headers: Vec::new(),
+        }
+    }
+
+    /// The same request, with the same payment if it carried one, may be sent
+    /// again shortly.
+    fn retryable(mut self) -> Self {
+        self.body["retryable"] = true.into();
+        self.headers.push(("Retry-After".into(), "5".into()));
+        self
+    }
+}
+
+/// Sell one piece of work for `price` satoshis. `work` runs only once the
+/// payment is credited; its `Err` refunds the buyer, and its text goes to the
+/// log, not to the buyer.
+pub async fn sell<F, Fut>(
+    req: &Request,
+    body: Vec<u8>,
+    env: &Env,
+    key: &str,
+    buyer: &str,
+    price: u64,
+    work: F,
+) -> Answer
+where
+    F: FnOnce(Vec<u8>) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let (payment, body) = match Payment::read(req, body) {
+        Ok(read) => read,
+        Err(answer) => return answer,
+    };
+    // What taking a payment needs is resolved before a price is quoted.
+    let url = env.var("CHAINTRACKS_URL").ok().map(|url| url.to_string());
+    let headers = match HostHeaderService::resolve(env, "HEADERS", url.as_deref()) {
+        Ok(headers) => headers,
+        Err(err) => return refusal(&err),
+    };
+    let work_limit = match payment_work_limit(env) {
+        Ok(limit) => limit,
+        Err(err) => return refusal(&err),
+    };
+    let claims = match env.d1("CLAIMS") {
+        Ok(claims) => claims,
+        Err(err) => return ledger_unavailable(&err.to_string()),
+    };
+    let door = Door {
+        key,
+        buyer,
+        price,
+        work_limit,
+        headers,
+        claims: D1PrefixStore(&claims),
+        wallet: StorageWallet { key },
+    };
+    door.sell(payment, || work(body)).await
+}
+
+/// A BRC-29 payment as the buyer sent it; `transaction` is its Atomic BEEF.
+struct Payment {
+    prefix: String,
+    suffix: String,
+    transaction: Vec<u8>,
+}
+
+impl Payment {
+    /// The payment a request carries, in the `x-bsv-payment` header or as the
+    /// part of that name in a multipart body, and the request's own body.
+    fn read(req: &Request, body: Vec<u8>) -> Result<(Option<Self>, Vec<u8>), Answer> {
+        let malformed = |why: String| {
+            Answer::error(
+                400,
+                "ERR_MALFORMED_PAYMENT",
+                format!("{why} Nothing was taken. If you have paid, present the same payment again, whole; do not pay again."),
+            )
+        };
+        let split = split_multipart_payment(req, body).map_err(|err| match err {
+            AuthCloudflareError::MalformedPayment(why) => malformed(why),
+            err => malformed(format!("The request body could not be read: {err}.")),
+        })?;
+        let header = req.headers().get(payment_headers::PAYMENT).ok().flatten();
+        let (prefix, suffix, transaction) = match (header, split.payment) {
+            (None, None) => return Ok((None, split.body)),
+            (Some(_), Some(_)) => {
+                return Err(malformed(
+                    "Send one payment: in the header or in the multipart body, not both.".into(),
+                ))
+            }
+            (Some(header), None) => {
+                let sent: BsvPayment = serde_json::from_str(&header).map_err(|_| {
+                    malformed("The x-bsv-payment header is not a payment's JSON.".into())
+                })?;
+                let transaction = from_base64(&sent.transaction);
+                (sent.derivation_prefix, sent.derivation_suffix, transaction)
+            }
+            (None, Some(part)) => {
+                let encoded = String::from_utf8_lossy(part.encoded_transaction());
+                let transaction = from_base64(&encoded);
+                (part.prefix().into(), part.suffix().into(), transaction)
+            }
+        };
+        let transaction = transaction
+            .map_err(|_| malformed("The payment's transaction is not base64.".into()))?;
+        let payment = Self {
+            prefix,
+            suffix,
+            transaction,
+        };
+        Ok((Some(payment), split.body))
+    }
+}
+
+/// The agent's wallet: the two calls that move coins.
+trait Wallet {
+    async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError>;
+    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<RefundInfo, RefundError>;
+}
+
+/// The wallet at [`STORAGE_URL`], opened with the agent's key.
+struct StorageWallet<'a> {
+    key: &'a str,
+}
+
+impl Wallet for StorageWallet<'_> {
+    async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError> {
+        let wallet = open(self.key).map_err(|err| {
+            StorageCallError::NoAnswer(AuthCloudflareError::ConfigError(err.to_string()))
+        })?;
+        let identity = wallet.identity_key().to_hex();
+        let mut storage = WorkerStorageClient::new(wallet, STORAGE_URL);
+        storage.make_available_typed().await?;
+        let user = storage.find_or_insert_user_typed(&identity).await?;
+        let auth = json!({"identityKey": identity, "userId": user["userId"]});
+        let args = json!({
+            "outputs": [{
+                "outputIndex": PAID_OUTPUT,
+                "protocol": "wallet payment",
+                "paymentRemittance": {
+                    "derivationPrefix": payment.prefix,
+                    "derivationSuffix": payment.suffix,
+                    "senderIdentityKey": buyer
+                }
+            }],
+            "labels": [format!("sender:{buyer}")],
+            "description": "Payment for API request"
+        });
+        storage
+            .internalize_action_with_tx_typed(auth, args, payment.transaction)
+            .await
+    }
+
+    /// Pays the buyer from the agent's coins. The refund's derivation follows
+    /// from the payment alone, so its receipt can be rebuilt when the answer to
+    /// the send is lost.
+    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<RefundInfo, RefundError> {
+        let (prefix, suffix) = refund_derivation(&PaymentOutpoint {
+            txid: paid.txid.clone(),
+            vout: PAID_OUTPUT,
+        });
+        let url = Some(STORAGE_URL);
+        let sent = issue_refund_with_derivation(
+            self.key,
+            buyer,
+            paid.satoshis,
+            "Refund: the service failed",
+            AGENT_NAME,
+            url,
+            &prefix,
+            &suffix,
+        )
+        .await;
+        let Err(RefundError::ProcessAction(why)) = sent else {
+            return sent;
+        };
+        match recover_refund_by_derivation(self.key, buyer, &prefix, &suffix, url).await {
+            Ok(Some(receipt)) => Ok(receipt),
+            _ => Err(RefundError::ProcessAction(why)),
+        }
+    }
+}
+
+fn open(key: &str) -> Result<ProtoWallet, PaymentVerifyError> {
+    PrivateKey::from_hex(key)
+        .map(|key| ProtoWallet::new(Some(key)))
+        .map_err(|err| PaymentVerifyError::KeyDerivation(err.to_string()))
+}
+
+/// One buyer at the door, with everything it reaches outside itself.
+struct Door<'a, H, C, W> {
+    key: &'a str,
+    buyer: &'a str,
+    price: u64,
+    work_limit: Option<u64>,
+    headers: H,
+    claims: C,
+    wallet: W,
+}
+
+impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
+    async fn sell<F, Fut>(&self, payment: Option<Payment>, work: F) -> Answer
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, String>>,
+    {
+        let taken = match payment {
+            None => Err(self.quote().await),
+            Some(payment) => self.take(payment).await,
+        };
+        let paid = match taken {
+            Ok(paid) => paid,
+            Err(answer) => return answer,
+        };
+        match work().await {
+            Ok(result) => served(&paid, result),
+            Err(why) => {
+                self.log("work_failed", &paid.txid, &why);
+                self.give_back(&paid).await
+            }
+        }
+    }
+
+    async fn quote(&self) -> Answer {
+        let wallet = match open(self.key) {
+            Ok(wallet) => wallet,
+            Err(err) => return refusal(&err),
+        };
+        let Ok(prefix) = create_nonce(&wallet, None, Some(AGENT_NAME)).await else {
+            return Answer::error(
+                503,
+                "ERR_PAYMENT_UNAVAILABLE",
+                "No price could be quoted just now. Send the request again.",
+            )
+            .retryable();
+        };
+        let price = self.price;
+        let mut answer = Answer::error(
+            402,
+            "ERR_PAYMENT_REQUIRED",
+            format!("Payment of {price} satoshis required to access this endpoint."),
+        );
+        answer.body["satoshisRequired"] = price.into();
+        answer.headers = [
+            (payment_headers::VERSION, "1.0".to_string()),
+            (payment_headers::SATOSHIS_REQUIRED, price.to_string()),
+            (payment_headers::DERIVATION_PREFIX, prefix),
+            (payment_headers::TRANSPORTS, "header,multipart".to_string()),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into();
+        answer
+    }
+
+    /// Verify, claim, credit. `Ok` is a credited payment, and its claim is held
+    /// for good.
+    async fn take(&self, payment: Payment) -> Result<VerifiedPayment, Answer> {
+        let wallet = open(self.key).map_err(|err| refusal(&err))?;
+        let ours = verify_nonce(&payment.prefix, &wallet, None, Some(AGENT_NAME))
+            .await
+            .unwrap_or(false);
+        if !ours {
+            return Err(Answer::error(
+                400,
+                "ERR_INVALID_DERIVATION_PREFIX",
+                "The payment's derivation prefix is not one this service quoted. Nothing was taken. Present the same payment again with the prefix of the quote it pays; do not pay again.",
+            ));
+        }
+
+        let paid = verify_brc29_payment_source_with_header_service(
+            self.key,
+            self.buyer,
+            &payment.prefix,
+            &payment.suffix,
+            &mut SliceSource::new(&payment.transaction),
+            PAID_OUTPUT as usize,
+            self.price,
+            Some(&self.headers),
+            self.work_limit,
+            None,
+            None,
+        )
+        .await
+        .map_err(|err| refusal(&err))?;
+
+        let take = self
+            .claims
+            .take_prefix(&payment.prefix, &paid.txid, AGENT_NAME)
+            .await
+            .map_err(|err| ledger_unavailable(&err.to_string()))?;
+        let (claim, hold) = match take {
+            PrefixTake::Held { claim, hold } => (claim, hold),
+            PrefixTake::NotHeld(PrefixClaim::OtherTransaction) => {
+                return Err(Answer::error(
+                    400,
+                    "ERR_PAYMENT_INVALID",
+                    "This quote was already used by another transaction, and a quote is paid once. Nothing was taken for this payment. Do not pay again: ask the operator of this service about both payments.",
+                ))
+            }
+            PrefixTake::NotHeld(_) => return Err(already_presented(&paid.txid)),
+        };
+
+        let answer = self.wallet.take(self.buyer, payment).await;
+        let said = |word: &str| matches!(&answer, Ok(answer) if answer[word] == true);
+        let merged = said("isMerge");
+        // A wallet that already held the transaction credits it here only when
+        // an earlier attempt at this door sent it and got no answer.
+        if said("accepted") && (!merged || claim == PrefixClaim::Retaken) {
+            self.log("credited", &paid.txid, &paid.satoshis.to_string());
+            return Ok(paid);
+        }
+        if merged && claim != PrefixClaim::Retaken {
+            self.log("already_held", &paid.txid, "the wallet held it before");
+            return Err(already_presented(&paid.txid));
+        }
+        let why = match answer {
+            Ok(answer) => format!("not a credit: {answer}"),
+            Err(err) => err.to_string(),
+        };
+        self.log("unconfirmed", &paid.txid, &why);
+        // Frees this attempt alone; the quote stays bound to this transaction.
+        if let Err(err) = self.claims.release_hold(hold).await {
+            self.log("claim_not_released", &paid.txid, &err.to_string());
+        }
+        let mut answer = Answer::error(
+            503,
+            "ERR_PAYMENT_UNCONFIRMED",
+            "This service could not confirm that it holds the payment, and served nothing. Present the same payment again; never pay again for this request.",
+        )
+        .retryable();
+        answer.body["txid"] = paid.txid.into();
+        Err(answer)
+    }
+
+    /// Refund a credited payment whose work failed. The payment's claim is
+    /// never released after a credit, so this runs once for a payment.
+    async fn give_back(&self, paid: &VerifiedPayment) -> Answer {
+        let err = match self.wallet.refund(self.buyer, paid).await {
+            Ok(refund) => {
+                self.log("refunded", &paid.txid, &refund.txid);
+                let mut answer = Answer::error(
+                    500,
+                    "ERR_SERVICE_FAILED_REFUND_ISSUED",
+                    "The service failed after your payment was taken, and the whole payment is refunded. Internalize the transaction in `refund`.",
+                );
+                answer.body["txid"] = paid.txid.clone().into();
+                answer.body["refund"] = json!({
+                    "transaction": refund.transaction,
+                    "derivationPrefix": refund.derivation_prefix,
+                    "derivationSuffix": refund.derivation_suffix,
+                    "senderIdentityKey": refund.sender_identity_key,
+                    "satoshis": refund.satoshis,
+                    "txid": refund.txid,
+                });
+                return answer;
+            }
+            Err(err) => err,
+        };
+        let state = match &err {
+            RefundError::ProcessAction(_) => {
+                "The refund was started and is not confirmed, so it is still owed to you."
+            }
+            RefundError::KeyDerivation(_)
+            | RefundError::CreateAction(_)
+            | RefundError::Signing(_)
+            | RefundError::BeefConstruction(_) => {
+                "The refund could not be paid now, and is owed to you."
+            }
+        };
+        self.log(
+            "refund_owed",
+            &paid.txid,
+            &format!("{} satoshis: {err}", paid.satoshis),
+        );
+        let mut answer = Answer::error(
+            500,
+            "ERR_SERVICE_FAILED_REFUND_FAILED",
+            format!("The service failed after your payment was taken. {state} Do not pay again: keep this signed answer and claim the refund from the operator of this service."),
+        );
+        answer.body["txid"] = paid.txid.clone().into();
+        answer.body["owed_sats"] = paid.satoshis.into();
+        answer
+    }
+
+    /// One line for the operator, in `wrangler tail`.
+    fn log(&self, event: &str, txid: &str, detail: &str) {
+        log(&format!(
+            "payment.{event} txid={txid} buyer={} {detail}",
+            self.buyer
+        ));
+    }
+}
+
+fn served(paid: &VerifiedPayment, result: Value) -> Answer {
+    let mut answer = Answer::ok(json!({
+        "status": "success",
+        "result": result,
+        "payment": {"satoshis_paid": paid.satoshis, "accepted": true, "txid": paid.txid}
+    }));
+    answer.headers = vec![
+        (
+            payment_headers::SATOSHIS_PAID.into(),
+            paid.satoshis.to_string(),
+        ),
+        (payment_headers::TXID.into(), paid.txid.clone()),
+    ];
+    answer
+}
+
+fn already_presented(txid: &str) -> Answer {
+    let mut answer = Answer::error(
+        409,
+        "ERR_PAYMENT_REPLAYED",
+        "This payment is already being processed or was already used. It is not taken twice. Do not pay again for the same request: ask the operator of this service what became of it, by its txid.",
+    );
+    answer.body["txid"] = txid.into();
+    answer
+}
+
+fn ledger_unavailable(why: &str) -> Answer {
+    log(&format!("payment.ledger_unavailable {why}"));
+    Answer::error(
+        503,
+        "ERR_PAYMENT_UNAVAILABLE",
+        "This service cannot take payments just now. Nothing was taken. If you have paid, present the same payment again; do not pay again.",
+    )
+    .retryable()
+}
+
+/// The answer to a payment that was not verified. Verification runs before the
+/// claim and before the wallet, so nothing was taken and the quote still
+/// stands. Status and code are the adapter's; every variant is named here, so
+/// one a later version adds fails the build.
+fn refusal(err: &PaymentVerifyError) -> Answer {
+    let (status, code) = err.response_class();
+    let answer = |description: String| Answer::error(status, code, description);
+    match err {
+        PaymentVerifyError::NoHeaderService
+        | PaymentVerifyError::BadWorkLimit { .. }
+        | PaymentVerifyError::KeyDerivation(_)
+        | PaymentVerifyError::Source(_) => {
+            log(&format!("payment.misconfigured {err}"));
+            answer("This service is not set up to take payments: its operator has to fix it. Nothing was taken. If you have paid, present the same payment again once it is fixed; do not pay again.".into())
+        }
+        PaymentVerifyError::Unverifiable { reason } if reason.is_server_side() => {
+            log(&format!("payment.header_service {reason}"));
+            answer("The payment could not be checked against block headers just now. Nothing was taken and the price stands. Present the same payment again shortly; do not pay again.".into())
+                .retryable()
+        }
+        PaymentVerifyError::Unverifiable { reason } => unverified(err, reason),
+        PaymentVerifyError::RootMismatch { .. } => answer(format!("{err}. Nothing was taken. Present the same payment again with a current merkle proof; do not pay again.")),
+        PaymentVerifyError::WrongScript { .. } | PaymentVerifyError::Underpaid { .. } => {
+            answer(format!("{err}. Nothing was taken. {ASK_OPERATOR}"))
+        }
+    }
+}
+
+const ASK_OPERATOR: &str = "Do not pay again on this answer: keep this payment, with its derivation prefix and suffix, and ask the operator of this service.";
+
+/// A payment that is not proven good: either this service did not judge it
+/// (413 and 422, no verdict on the payment), or what was sent does not hold.
+fn unverified(err: &PaymentVerifyError, reason: &UnverifiableReason) -> Answer {
+    let (status, code) = err.response_class();
+    let node = reason.node_answer();
+    let advice = if reason.is_size_decline() || reason.is_memory_decline() {
+        // The reason's own text says when to present the payment again.
+        "Nothing was taken.".into()
+    } else if let Some(node) = &node {
+        match node.code {
+            _ if reason.is_work_decline() => "Nothing was taken.".into(),
+            node_word::NOT_JUDGED_CODE => format!("Nothing was taken. Present the same payment again once transaction {} is mined, with its merkle proof.", node.txid),
+            node_word::NOT_FINAL_CODE => "Nothing was taken. Present the same payment again once its lock time has passed; do not pay again.".into(),
+            node_word::IMMATURE_COINBASE_CODE => "Nothing was taken. Present the same payment again once the coinbase it spends is mature; do not pay again.".into(),
+            _ => format!("Nothing was taken. {ASK_OPERATOR}"),
+        }
+    } else {
+        "Nothing was taken. Present the same payment again, whole, as the wallet's createAction returned it; do not pay again.".into()
+    };
+    let reason_text = reason.to_string();
+    let text = reason_text.trim_end_matches('.');
+    let mut answer = Answer::error(status, code, format!("{text}. {advice}"));
+    if let Some(Value::Object(limit)) = err
+        .memory_decline_body()
+        .or_else(|| err.size_decline_body())
+    {
+        for (name, value) in limit {
+            if name != "code" && name != "description" {
+                answer.body[name] = value;
+            }
+        }
+    } else if let Some(node) = node {
+        if reason.is_work_decline() {
+            answer.body["txid"] = node.txid.into();
+            answer.body["input"] = node.input.into();
+        } else {
+            answer.body["data"] = node.data();
+        }
+    }
+    answer
+}
+
+fn log(line: &str) {
+    #[cfg(target_arch = "wasm32")]
+    worker::console_log!("{line}");
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = line;
+}
+
+#[cfg(test)]
+#[path = "door_tests.rs"]
+mod tests;

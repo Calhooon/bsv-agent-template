@@ -97,16 +97,16 @@ jobs:
       - name: Run wasm32
         run: cargo clippy --all-targets --target wasm32-unknown-unknown -- -D warnings
       - name: Install Wasm test runner
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+        run: cargo install wasm-bindgen-cli --version "$(cargo pkgid wasm-bindgen | sed 's/.*[#@]//')" --locked
       - name: Test signed Worker responses
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test --target wasm32-unknown-unknown signed_review_tests
+        run: cargo test --target wasm32-unknown-unknown
+      # worker-build and the worker crate are released together: install the locked one.
       - name: Install worker-build
-        run: cargo install worker-build --locked
+        run: cargo install worker-build --version "$(cargo pkgid worker | sed 's/.*[#@]//')" --locked
       - name: Build the Worker without deployment credentials
         run: BUILD_HOUR=$(date -u +%Y-%m-%dT%H) worker-build --release
-
 
   deny:
     runs-on: ubuntu-latest
