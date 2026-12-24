@@ -7,8 +7,8 @@
 //! - `POST /paid`                  authenticated, paid: [`paid_work`]
 //!
 //! To sell your own work, replace the body of [`paid_work`], set
-//! [`PAID_ENDPOINT_PRICE`] and describe the route in [`manifest`]. The payment
-//! itself is `door.rs`.
+//! [`PAID_ENDPOINT_PRICE`] and [`OPERATOR_CONTACT`], and describe the route in
+//! [`manifest`]. The payment itself is `door.rs`.
 
 use bsv_middleware_cloudflare::{
     add_cors_headers, init_panic_hook,
@@ -28,6 +28,14 @@ mod health;
 
 /// Your agent's name, in the manifest and in the ledger.
 const AGENT_NAME: &str = "bsv-agent-template";
+const _: () = assert!(
+    is_ledger_label(AGENT_NAME),
+    "AGENT_NAME labels rows of the ledger: no `#`, no control character"
+);
+
+/// Where a buyer asks you about a payment: an address or a URL you read. It is
+/// `contact` in the manifest, and the answers of the paid route point there.
+const OPERATOR_CONTACT: &str = "operator@agent.example";
 
 /// Price of `/paid` in satoshis.
 const PAID_ENDPOINT_PRICE: u64 = 10;
@@ -35,12 +43,28 @@ const _: () = assert!(PAID_ENDPOINT_PRICE > 0, "a paid route has a price");
 
 /// YOUR WORK GOES HERE. It runs once the buyer's payment is credited, with the
 /// body of their request. `Ok` is what they bought. `Err` refunds them the whole
-/// payment; its text goes to your log.
+/// payment; its text goes to your log. Return `Err`, do not panic: a panic ends
+/// the request with no answer and no refund.
 ///
 /// This example answers the deployment's `PAID_MESSAGE`, and fails without one.
 async fn paid_work(env: &Env, _request: Vec<u8>) -> std::result::Result<Value, String> {
     let message = env.var("PAID_MESSAGE").map_err(|err| err.to_string())?;
     Ok(json!({ "message": message.to_string() }))
+}
+
+/// Whether the adapter's ledger takes `name` as the label of its rows.
+const fn is_ledger_label(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // U+0080 to U+009F, the other control characters, are 0xC2 and a byte below 0xA0.
+        let wide = bytes[i] == 0xC2 && bytes[i + 1] < 0xA0;
+        if bytes[i] == b'#' || bytes[i].is_ascii_control() || wide {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Authenticated, no payment: `buyer` is the caller's identity key.
@@ -138,6 +162,7 @@ fn manifest(server_key: &str) -> Result<Value> {
     Ok(json!({
         "name": AGENT_NAME,
         "description": "BSV agent template with BRC-31 authentication and BRC-29 micropayments. Fork this to build your own paid API agent.",
+        "contact": OPERATOR_CONTACT,
         "serverIdentityKey": server_identity,
         "authProtocol": "brc-31",
         "authEndpoint": "/.well-known/auth",
@@ -149,8 +174,8 @@ fn manifest(server_key: &str) -> Result<Value> {
             "refundProtocol": "brc-29",
             "refundFormat": {
                 "transaction": "string (base64 AtomicBEEF)",
-                "derivationPrefix": "string (base64, HMAC-derived nonce)",
-                "derivationSuffix": "string (base64, random 32 bytes)",
+                "derivationPrefix": "string (base64 SHA-256 of 'bsv-middleware refund v1 prefix <txid>.0', <txid> being the payment's; not a nonce)",
+                "derivationSuffix": "string (base64 SHA-256 of 'bsv-middleware refund v1 suffix <txid>.0', <txid> being the payment's; not random)",
                 "senderIdentityKey": "string (66-char hex compressed pubkey)",
                 "satoshis": "integer (amount refunded)",
                 "txid": "string (64-char hex transaction ID)"

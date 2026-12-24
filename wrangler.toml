@@ -2,11 +2,16 @@ name = "bsv-agent-template"
 main = "build/worker/shim.mjs"
 compatibility_date = "2024-01-01"
 
-# Your Cloudflare account ID.
+# Your Cloudflare account ID. Set it before any command that creates or deploys.
 account_id = "your-cloudflare-account-id-here"
 
 [build]
 command = "BUILD_HOUR=$(date -u +%Y-%m-%dT%H) worker-build --release"
+
+# Workers Logs: the README's "Settling by hand" reads them. Keep every line: do
+# not set head_sampling_rate below 1, its default.
+[observability]
+enabled = true
 
 # Sessions. Create with: npx wrangler kv namespace create AUTH_SESSIONS
 [[kv_namespaces]]

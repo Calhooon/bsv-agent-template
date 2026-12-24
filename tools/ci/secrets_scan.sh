@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Estate shapes from epoch's pre-push hook and bsv-stack-lean/tools/mirror_sync.sh.
+# Fails when a tracked file, a commit since the base or an uncommitted edit holds
+# the shape of a secret: an access token, a private key, an API key.
 # Report paths and line numbers only, never matched values.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
