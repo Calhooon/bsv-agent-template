@@ -278,9 +278,12 @@ fn refused(answer: &Answer) -> (u16, String) {
         text.contains("do not pay") || text.contains("never pay again"),
         "{text}"
     );
-    for invitation in ["new payment", "fresh", "corrected", "new quote", "402"] {
+    for invitation in ["new payment", "fresh", "corrected", "new quote"] {
         assert!(!text.contains(invitation), "{text}");
     }
+    // As a word: a txid in the text may hold these digits.
+    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric());
+    assert!(!words.any(|word| word == "402"), "{text}");
     assert_eq!(answer.body["status"], "error");
     (answer.status, answer.body["code"].as_str().unwrap().into())
 }
