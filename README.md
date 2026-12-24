@@ -107,7 +107,9 @@ When a buyer asks you about a payment, find its txid in two places.
 
 **The log.** In the Cloudflare dashboard, open your Worker, then Observability, and search for the txid. `wrangler.toml` turns these Workers Logs on. [Cloudflare keeps them](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for 7 days at most, so settle or copy a line that needs you before then. `npx wrangler tail` shows only what happens while it runs.
 
-Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail. What is missing counts too, so keep every line: stay under your plan's daily log limit, and leave `head_sampling_rate` at 1, its default. Once the request is over:
+Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail. What is missing counts too, so keep every line: stay under your Cloudflare account's daily log limit, which all your Workers share; keep what your own work logs well under [256 KB a request](https://developers.cloudflare.com/workers/platform/limits/#log-size), past which Cloudflare records no more of it; and leave `head_sampling_rate` at 1, its default. If any of these did not hold that day, a missing line proves nothing: do not pay by hand on it.
+
+New lines usually appear within a minute: wait at least that long after a request ends before you read its log. The last line for a txid is the one that counts: a payment can be `unconfirmed` and later `served`. Once the request is over:
 
 | Event | What it means | What you do |
 |:--|:--|:--|
@@ -118,11 +120,13 @@ Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail. Wh
 | `work_failed`, then nothing | the request ended during the refund, which may have been sent | the same: do not pay by hand, ask for its receipt |
 | `credited`, then nothing | the buyer paid the amount in the detail and was not answered | refund that amount once, and write it down |
 | `unconfirmed` | the wallet did not confirm the credit, and nothing was served | have the buyer present the same payment again |
-| `claim_not_released`, after `unconfirmed` | the same, but the ledger still holds the claim, so the buyer meets a 409 | free the claim (below), then have the buyer present the same payment again |
-| no line, and the ledger holds the claim | the request ended before the wallet's answer was known | the same: free the claim (below), then have the buyer present the same payment again |
+| `claim_not_released`, after `unconfirmed` | the wallet did not confirm the credit, nothing was served, and the ledger still holds the claim (`released` is 0; if it is 1, this is `unconfirmed`), so the buyer meets a 409 | once a block explorer shows the payment mined, do the work for them yourself, once, and write it down |
+| no line, and the ledger holds the claim | the log does not say what became of it: the request may still be running, may have ended early, or its lines were not kept | the same, once the request is surely over and the buyer has given you the quote in the row's `nonce`, which shows the payment is theirs |
 | `already_held` | your wallet had this payment before this door saw it, and nothing was served here | find what else takes payments with this key, and what it did with this one; if nothing served or refunded it, refund it once |
 
 `ledger_unavailable`, `misconfigured` and `header_service` name no txid: nothing was taken, and the line says what to fix.
+
+To pay a buyer by hand, pay their identity key from any BRC-100 wallet that can pay one; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
 
 **The ledger.**
 
@@ -132,13 +136,9 @@ npx wrangler d1 execute CLAIMS --remote --command "SELECT * FROM payment_claims 
 
 A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment.
 
-**A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later. `None` alone is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on.
+**Leave the ledger as it is.** A held claim is what keeps a payment from being taken or served twice. Do not change or delete a row by hand.
 
-**Free a claim** only when the log still covers the time since `created_at` and shows no `credited` for this txid:
-
-```bash
-npx wrangler d1 execute CLAIMS --remote --command "UPDATE payment_claims SET released = 1 WHERE txid = '<txid>' AND released = 0"
-```
+**A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later. `None` alone is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on. Until a receipt comes, tell the buyer that the refund is unsettled and stays owed to them, and ask again later.
 
 ## Checks
 

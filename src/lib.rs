@@ -43,8 +43,9 @@ const _: () = assert!(PAID_ENDPOINT_PRICE > 0, "a paid route has a price");
 
 /// YOUR WORK GOES HERE. It runs once the buyer's payment is credited, with the
 /// body of their request. `Ok` is what they bought. `Err` refunds them the whole
-/// payment; its text goes to your log. Return `Err`, do not panic: a panic ends
-/// the request with no answer and no refund.
+/// payment; its text goes to your log. Do not put the request's own text in it:
+/// that log is what you settle payments from. Return `Err`, do not panic: a
+/// panic ends the request with no answer and no refund.
 ///
 /// This example answers the deployment's `PAID_MESSAGE`, and fails without one.
 async fn paid_work(env: &Env, _request: Vec<u8>) -> std::result::Result<Value, String> {
