@@ -357,11 +357,16 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
         let (claim, hold) = match take {
             PrefixTake::Held { claim, hold } => (claim, hold),
             PrefixTake::NotHeld(PrefixClaim::OtherTransaction) => {
+                self.log(
+                    "quote_used",
+                    &paid.txid,
+                    &format!("{} satoshis: quote {}", paid.satoshis, payment.prefix),
+                );
                 return Err(Answer::error(
                     400,
                     "ERR_PAYMENT_INVALID",
                     "This quote was already used by another transaction, and a quote is paid once. Nothing was taken for this payment. Do not pay again: ask the operator of this service (`contact` in its manifest) about both payments.",
-                ))
+                ));
             }
             PrefixTake::NotHeld(_) => return Err(already_presented(&paid.txid)),
         };

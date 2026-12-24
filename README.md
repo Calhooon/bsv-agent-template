@@ -5,7 +5,7 @@ A Cloudflare Worker, in Rust, that sells work for BSV micropayments. Fork it, re
 What the template does for you:
 
 - **Knows who is asking.** Every request is signed by the caller, every answer to them is signed by you ([BRC-31](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0031.md)).
-- **Quotes, checks and takes the payment.** An unpaid call gets a 402 with the price. A payment ([BRC-29](https://github.com/bitcoin-sv/BRCs/blob/master/peer-to-peer/0029.md)) is verified against block headers before anything is taken, and is taken once.
+- **Quotes, checks and takes the payment.** An unpaid call gets a 402 with the price. A payment ([BRC-29](https://github.com/bitcoin-sv/BRCs/blob/master/payments/0029.md)) is verified against block headers before anything is taken, and is taken once.
 - **Gives the money back.** If your work returns an error after a payment was taken, the buyer is refunded in the same answer, or told, signed, what you owe them.
 
 ## From fork to a first paid call
@@ -120,6 +120,7 @@ Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail:
 | `unconfirmed` | the wallet did not confirm the credit, and nothing was served; the detail is why |
 | `claim_not_released` | after `unconfirmed`: the ledger did not confirm that it freed the claim |
 | `already_held` | your wallet had this payment before this door saw it, and nothing was served here |
+| `quote_used` | this payment pays you, but another transaction already used its quote; nothing was taken; the detail is the amount and the quote |
 
 `ledger_unavailable`, `misconfigured` and `header_service` name no txid: the line says what to fix.
 
@@ -131,28 +132,30 @@ What is missing counts too, so keep every line: stay under your Cloudflare accou
 npx wrangler d1 execute CLAIMS --remote --command "SELECT * FROM payment_claims WHERE txid = '<txid>'"
 ```
 
-A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment; if the buyer was told that another transaction used its quote, step 6 is theirs.
+A row shows that the payment was claimed: its quote (`nonce`), this agent, when it was first claimed (`created_at`, in seconds) and whether the claim is held (`released` is 0) or was freed (1). It does not show the buyer, the amount, or whether the payment was credited, served or refunded: only the log does. No row means that this door did not take the payment. A row from before migration 0002 has no txid: look for it by its quote, with `WHERE nonce = '<quote>'`. If the payment was refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If the buyer was told that another transaction used its quote, step 6 is theirs.
 
 **Leave the ledger as it is.** A held claim is what keeps a payment from being taken or served twice. Do not change or delete a row by hand.
 
-**The steps.** Wait until the request is surely over, and a minute more for its lines to appear. Check that you have not settled this payment already: the log does not show what you did by hand. Then take the payment's last line and its row, and do the first step that fits:
+**The steps.** Wait until the request is surely over, and a minute more for its lines to appear. Check that you have not settled this payment already: the log does not show what you did by hand. Then take all of the payment's lines and its row, and do the first step that fits. `served`, `refunded`, `refund_owed` and `already_held` are final: a payment has at most one of them, and it counts wherever it stands among the lines.
 
-1. **The last line is `served`.** The buyer was answered. If the answer did not reach them, do the work for them again, once, and write it down.
-2. **The last line is `refunded`.** If the buyer does not have the refund, ask for its receipt (below) and send it. On an error, ask again later. If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the refund may still be on its way.
-3. **The last line is `refund_owed`.** The door sent no refund and will not send one. Pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
-4. **The last line is `already_held`.** Find what else takes payments with this key, and what it did with this one. Only if nothing served or refunded it, refund it once, by hand, and write it down.
-5. **The ledger's `released` is 1, whether or not a line was kept.** The wallet did not confirm the credit, nothing was served, and the door freed the claim. Have the buyer present the same payment again. If it ends here again, the detail of `unconfirmed` says what to fix; then, once a block explorer shows the payment mined, have them present it again. Until it is mined, the buyer's coins have not moved.
-6. **There is no row for this txid, and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later. It writes no log line for it.
-   - Ask the buyer for the quote, and run the query above with `WHERE nonce = '<quote>'`. The row's `txid` is the other transaction. If there is no row, or it names the buyer's own txid, this is not the step.
-   - Look the other transaction up in the log. If it was `served` and was never mined, the buyer already has the work, and this payment is the one that pays for it: nothing is owed.
-   - Otherwise, once a block explorer shows this payment mined, with at least your price in its first output, do the work for the buyer yourself, once, and write it down. That moves no money. Do not pay by hand on it.
+**Before you pay or do work by hand, in any step, see the payment mined on a block explorer.** Until then the buyer's coins have not moved: wait. If it is never mined, nothing is owed.
+
+1. **There is a `served` line.** The buyer was answered. If the answer did not reach them, do the work for them again, once, and write it down.
+2. **There is a `refunded` line.** If the buyer does not have the refund, ask for its receipt (below) and send it. On an error, ask again later. If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the refund may still be on its way.
+3. **There is a `refund_owed` line.** The door sent no refund and will not send one. Once the payment is mined, pay that amount to that buyer once, by hand, and write it down. This is the only step that pays by hand for a payment this door took.
+4. **There is an `already_held` line.** Find what else takes payments with this key, and what it did with this one. Only if nothing served or refunded it, and once it is mined, refund the amount of its first output once, by hand, and write it down.
+5. **The ledger's `released` is 1, whether or not a line was kept.** The wallet did not confirm the credit, nothing was served, and the door freed the claim. Have the buyer present the same payment again. If it is then refused as short because you raised the price, see [Sell your own work](#sell-your-own-work). If it ends here again, the detail of `unconfirmed` says what to fix; then, once a block explorer shows the payment mined, have them present it again. If it still ends here a day after the payment was mined, do the work for the buyer yourself, once, and write it down. Do not pay by hand: the door can still take this payment.
+6. **There is a `quote_used` line, or there is no row for this txid and the buyer was told that its quote was already used by another transaction.** The door took nothing for this payment and will not take it later.
+   - If there is no `quote_used` line, have the buyer present the same payment again: the door checks it, takes nothing, and writes the line. Without that line, this is not the step.
+   - Run the query above with `WHERE nonce = '<quote>'`, the quote in that line. The row's `txid` is the other transaction. Look it up in the log.
+   - Wait until a block explorer shows this payment mined. If, a day after that, the other transaction is still not mined, and it was `served` or `refunded` to this same buyer, nothing is owed: this payment is the one that pays for it.
+   - Otherwise do the work for the buyer in that line yourself, once, and write it down. Do not pay by hand on it.
 7. **Everything else with a row, whatever the log shows or does not show.** Do not pay by hand: a refund may still be on its way.
-   - Wait until a block explorer shows the payment mined. Until then the buyer's coins have not moved.
-   - If there is no line, ask the buyer for the quote in the row's `nonce`, which shows the payment is theirs.
+   - If there is no line, ask the buyer for the quote, and compare it with the row's `nonce`; do not send them yours. A match shows the payment is theirs. Ask for their identity key too: the receipt call below needs it.
    - Ask for a refund's receipt (below). If there is one, send it. On an error, ask again later.
    - If there is none, or there is still an error a day after you first asked, do the work for the buyer yourself, once, and write it down. That moves no money, and the door will not serve or refund this payment again: its claim is held.
 
-To pay a buyer by hand, ask them, through the contact they used, for the quote in the row's `nonce`, which shows the payment is theirs, and for a BSV address. Pay the amount to that address once, from any wallet; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
+To pay a buyer by hand, ask them, through the contact they used, for the quote, and compare it with the row's `nonce`; do not send them yours. A match shows the payment is theirs. Ask for a BSV address too. Pay the amount to that address once, from any wallet; it need not be your agent's. Such a payment leaves no trace in your agent's log: write it down.
 
 **A refund's receipt.** From your Worker's code, call the adapter's `recover_refund_by_derivation` with your key, the buyer's identity key, the prefix and suffix that `refund_derivation` gives for the payment's txid and output 0, and `STORAGE_URL`. A receipt is the buyer's refund: send it to them. On an error, pay nothing and ask again later; steps 2 and 7 say when to stop asking. `None` is not a reason to pay: the [adapter's README](https://crates.io/crates/bsv-middleware-cloudflare), under "Refunds", says what it depends on. Until you have sent a receipt or done the work, tell the buyer that the payment is unsettled and that you still owe them.
 

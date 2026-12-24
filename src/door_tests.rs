@@ -506,6 +506,13 @@ async fn a_payment_presented_again_is_answered_as_that_payment_and_taken_once() 
     let answer = shop.pay(&second).await;
     assert_eq!(refused(&answer), is(400, "ERR_PAYMENT_INVALID"));
     assert_eq!((shop.wallet.takes.get(), shop.worked.get()), (1, 1));
+    let line = format!(
+        "payment.quote_used txid={} buyer={} 200 satoshis: quote {}",
+        second.txid(),
+        shop.buyer,
+        second.prefix
+    );
+    LOGGED.with_borrow(|lines| assert_eq!(lines.last(), Some(&line)));
 }
 
 #[tokio::test]
