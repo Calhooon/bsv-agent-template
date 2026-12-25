@@ -39,6 +39,10 @@ jobs:
             ubuntu-test-
       - name: Run test
         run: cargo test
+      # A fork's own settings differ from these, so a fork does not run it.
+      - name: Test that the template ships with its placeholders
+        if: github.repository == 'Calhooon/bsv-agent-template'
+        run: cargo test -- --ignored
 
   fmt:
     runs-on: ubuntu-latest

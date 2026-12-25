@@ -186,6 +186,8 @@ tools/ci/secrets_scan.sh origin/main
 
 The runner comes with `wasm-bindgen-cli`, at the version of `wasm-bindgen` in Cargo.lock. CI runs all of them, and builds the Worker, on every pull request.
 
+Your own settings in `wrangler.toml` keep these green. One test, `the_template_ships_with_a_placeholder_header_service_and_no_storage_charge_cap`, holds the file as the template ships it, so it is expected to fail once you set your own values: `cargo test` lists it as ignored, and only this repository's CI runs it (`cargo test -- --ignored`).
+
 ## Files
 
 | | |

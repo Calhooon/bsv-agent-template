@@ -475,14 +475,27 @@ async fn a_header_service_fault_keeps_the_price_for_the_same_payment() {
     assert_eq!(shop.pay(&payment).await.status, 200);
 }
 
+/// The header service that `wrangler.toml` ships with.
+const PLACEHOLDER_URL: &str = "https://chaintracks.invalid";
+
+#[test]
+#[ignore = "holds the template as shipped, not a fork's settings"]
+fn the_template_ships_with_a_placeholder_header_service_and_no_storage_charge_cap() {
+    let shipped = include_str!("../wrangler.toml");
+    for line in [
+        format!("CHAINTRACKS_URL = {PLACEHOLDER_URL:?}"),
+        "STORAGE_CHARGE_CAP = \"\"".into(),
+    ] {
+        assert!(
+            shipped.lines().any(|set| set == line),
+            "wrangler.toml does not hold `{line}`. In a fork this is expected once you put in your own settings: keep them. The template itself ships that line."
+        );
+    }
+}
+
 #[test]
 fn a_service_that_is_not_set_up_answers_its_own_fault() {
-    let shipped = include_str!("../wrangler.toml");
-    let line = shipped
-        .lines()
-        .find_map(|line| line.strip_prefix("CHAINTRACKS_URL = "));
-    let shipped = line.unwrap().trim_matches('"');
-    for url in [None, Some(""), Some(shipped)] {
+    for url in [None, Some(""), Some(PLACEHOLDER_URL)] {
         let err = UrlHeaderService::resolve(url).err().unwrap();
         assert_eq!(refused(&refusal(&err)), is(500, "ERR_SERVER_MISCONFIGURED"));
     }
@@ -741,8 +754,6 @@ async fn a_refund_that_was_not_signed_is_owed_and_its_line_names_the_rule() {
 
 #[test]
 fn a_storage_charge_cap_is_a_whole_number_of_satoshis_or_none() {
-    let shipped = include_str!("../wrangler.toml");
-    assert!(shipped.contains("\nSTORAGE_CHARGE_CAP = \"\"\n"));
     for none in [None, Some(""), Some("  ")] {
         assert_eq!(storage_charge_cap(none).unwrap(), None);
     }
@@ -1072,6 +1083,7 @@ mod signed {
         };
         let failed = || async { Err("failed".to_string()) };
         let answer = door.sell(Some(payment.again()), failed).await;
+        assert_eq!(answer.body["txid"], payment.txid());
         let last = lines(&shop, &payment).pop().unwrap();
         let again = door.sell(Some(payment.again()), failed).await;
         assert_eq!(refused(&again), is(409, "ERR_PAYMENT_REPLAYED"));
@@ -1079,11 +1091,21 @@ mod signed {
         (answer, last)
     }
 
-    /// The buyer holds the whole payment in output 0 of the one refund sent.
+    /// The buyer holds the whole payment in output 0 of the one refund sent, and
+    /// its derivation is the one the README finds a receipt by: that of the
+    /// payment's txid and output 0.
     fn refunded_whole(storage: &Storage, answer: &Answer) -> String {
         assert_eq!(answer.body["code"], "ERR_SERVICE_FAILED_REFUND_ISSUED");
         let refund = &answer.body["refund"];
         let half = |name: &str| refund[name].as_str().unwrap().to_string();
+        let derivation = refund_derivation(&PaymentOutpoint {
+            txid: answer.body["txid"].as_str().unwrap().into(),
+            vout: 0,
+        });
+        assert_eq!(
+            (half("derivationPrefix"), half("derivationSuffix")),
+            derivation
+        );
         let lock = expected_brc29_locking_script(
             &key(2).to_hex(),
             &key(1).public_key().to_hex(),
