@@ -11,7 +11,7 @@ A public template: a Rust Cloudflare Worker that sells work for BSV micropayment
 
 ## The door's rules
 
-1. An unpaid call is a 402 with the exact price. Header service, work limit and ledger binding are resolved before a price is quoted.
+1. An unpaid call is a 402 with the exact price. Header service, work limit, storage charge cap and ledger binding are resolved before a price is quoted.
 2. A payment is verified before anything is claimed or taken. `refusal` names every `PaymentVerifyError` variant, with the adapter's status and code (`response_class`).
 3. A bound of this service (work, memory, size) or a spend it cannot settle is not judged: 422 or 413, never 400.
 4. A payment is taken once: the adapter's prefix claim in D1. A ledger that cannot be read is a retryable 503.
