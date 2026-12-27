@@ -82,7 +82,7 @@ Quotes do not expire, and a payment is held to the price of the day it arrives. 
 
 The template's price is fixed, and its quote is bound to this agent, not to a request or an amount. If your price depends on the request, keep a record that binds each quote to its request and its price, and hold the payment to that record.
 
-Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. For a refund the door signs one transaction, whose only input is the payment's own output and whose only output pays the buyer; anything else is not signed, and the refund is owed. `STORAGE_URL` can name any wallet storage server that speaks the same protocol: one you run or one you trust. One you can run yourself is [bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare), open source under MIT: a Cloudflare Worker with a D1 database, R2 storage and a KV namespace, its migrations in the repository. What a server takes for itself is its own rule, and on one you run that rule is yours: look before you rely on another's.
+Payments and refunds go through the wallet storage server named by `STORAGE_URL` in `src/door.rs`. For a refund the door signs one transaction, whose only input is the payment's own output and whose only output pays the buyer; anything else is not signed, and the refund is owed. `STORAGE_URL` can name any wallet storage server that speaks the same protocol: one you run or one you trust. One you can run yourself is [bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare), open source under MIT: a Cloudflare Worker with a D1 database, R2 storage and a KV namespace, its migrations in the repository. Changing `STORAGE_URL` opens a different, empty wallet at the new server: coins at the old one stay at the old one. What a server takes for itself is its own rule, and on one you run that rule is yours: look before you rely on another's.
 
 ## Endpoints
 
@@ -119,17 +119,17 @@ When a buyer asks you about a payment, look first at what they gave you: a txid 
 
 **The log.** In the Cloudflare dashboard, open your Worker, then Observability, and search for the txid. `wrangler.toml` turns these Workers Logs on. [Cloudflare keeps them](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for 7 days at most, so settle or copy a line that needs you before then. `npx wrangler tail` shows only what happens while it runs.
 
-Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail:
+Each line is `payment.<event> txid=<txid> buyer=<identity key>` and a detail. A line is at most 512 characters, and names a failure by its kind. A storage server's answer, a refund's derivation and an error's own text are never in it, save your work's own in `work_failed`:
 
 | Event | What it means |
 |:--|:--|
 | `credited` | your wallet took the payment; the detail is the amount |
 | `served` | the work was done and its answer built; the detail is the amount |
-| `work_failed` | the work returned an error, and the refund starts next; the detail is the error |
+| `work_failed` | the work returned an error, and the refund starts next; the detail is the text of your `Err`, cut to fit the line |
 | `refunded` | the refund was sent; the detail is its txid, the amount returned, and `fee`, the network fee the payment paid |
-| `refund_owed` | no refund was sent; the detail is the amount owed and why: the storage server's reason, or what the door did not sign |
+| `refund_owed` | no refund was sent; the detail is the amount owed and the kind of failure, with the storage server's reason word where the adapter knows it |
 | `not_refundable` | the payment does not cover the network fee of a refund: nothing was sent and nothing was refunded |
-| `refund_unconfirmed` | the refund may have been sent; the detail is the amount and why |
+| `refund_unconfirmed` | the refund may have been sent; the detail is the amount and the kind of failure |
 | `unconfirmed` | the wallet did not confirm the credit, and nothing was served; the detail is why |
 | `claim_not_released` | after `unconfirmed`: the ledger did not confirm that it freed the claim |
 | `already_held` | your wallet had this payment before this door saw it, and nothing was served here |

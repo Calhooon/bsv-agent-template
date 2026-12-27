@@ -36,6 +36,21 @@ fn events(shop: &Shop, payment: &Payment) -> Vec<String> {
     lines.map(|(event, _)| event).collect()
 }
 
+/// Every line logged in this test is one line, of at most 512 characters.
+fn lines_are_bounded() {
+    LOGGED.with_borrow(|lines| {
+        for line in lines {
+            assert!(line.chars().count() <= 512, "{}", line.chars().count());
+            assert!(!line.contains(char::is_control), "{line:?}");
+        }
+    });
+}
+
+/// The last line logged, whole.
+fn last_line() -> String {
+    LOGGED.with_borrow(|lines| lines.last().unwrap().clone())
+}
+
 const PRICE: u64 = 100;
 /// Between the Genesis and Chronicle upgrades.
 const PROVEN_AT: u32 = 900_000;
@@ -731,45 +746,87 @@ async fn a_payment_the_network_fee_takes_whole_is_told_that_nothing_was_refunded
 async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
     let coin = coin(OP_TRUE);
     let txid = || "ab".repeat(32);
-    let debug = || "words".to_string();
+    let debug = || "words\n".repeat(20_000);
+    let kept = || format!("{}; the action was not aborted: {}", debug(), debug());
     let unavailable = |reason: &str| PaymentRefundError::InputUnavailable {
-        debug: format!("words [reason: {reason}]"),
+        debug: format!("{} [reason: {reason}]", debug()),
     };
+    // As the client words a key that does not match.
+    let signing = r#"no key matches (input 0, key_id="cHJlZml4 c3VmZml4", tried=Self_)"#;
     let owed = [
         (unavailable("sourcePending"), "(sourcePending)"),
         (unavailable("spent"), "(spent)"),
+        (unavailable("another word"), "output is unavailable"),
         (
             PaymentRefundError::NamedInputsShort { debug: debug() },
             "does not cover",
         ),
         (
-            PaymentRefundError::UnexpectedTemplate("2 inputs,\nnot 1".into()),
-            "2 inputs, not 1",
+            PaymentRefundError::UnexpectedTemplate(debug()),
+            "is not this refund, and was not signed",
+        ),
+        (
+            PaymentRefundError::UnexpectedTemplate(kept()),
+            "was not signed; the action was not aborted",
+        ),
+        (
+            PaymentRefundError::AboveLargest {
+                asked: 9,
+                largest: 7,
+            },
+            "9 satoshis is above the largest for this payment, 7",
         ),
         (
             PaymentRefundError::NotSent {
                 txid: txid(),
-                debug: debug(),
+                debug: kept(),
             },
-            "not sent",
+            "was not sent; the action was not aborted",
         ),
-        (RefundError::CreateAction("down".into()).into(), "down"),
-        (RefundError::BeefConstruction("cut".into()).into(), "cut"),
+        (RefundError::Signing(signing.into()).into(), "not signed"),
+        (
+            RefundError::Signing(kept()).into(),
+            "not signed; the action was not aborted",
+        ),
+        (
+            RefundError::KeyDerivation(debug()).into(),
+            "gave no key for it",
+        ),
+        (
+            RefundError::CreateAction(debug()).into(),
+            "did not build the refund",
+        ),
+        (
+            RefundError::CreateAction(format!("{}; no abort was sent: words", debug())).into(),
+            "did not build the refund; the action was not aborted",
+        ),
+        (
+            RefundError::BeefConstruction(debug()).into(),
+            "could not be put together",
+        ),
     ];
     let unconfirmed = [
         (
             PaymentRefundError::ProcessAction {
                 txid: txid(),
-                debug: "lost".into(),
+                debug: debug(),
             },
-            "lost",
+            "did not confirm refund abab",
+        ),
+        (
+            RefundError::ProcessAction(debug()).into(),
+            "did not confirm the refund",
         ),
         (
             PaymentRefundError::SendFailed {
                 txid: txid(),
                 debug: debug(),
             },
-            "failed",
+            "as failed",
+        ),
+        (
+            PaymentRefundError::ListActions(debug()),
+            "not one this door",
         ),
     ];
     let owed = owed
@@ -799,8 +856,211 @@ async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
         let (_, line) = lines(&shop, &payment).pop().unwrap();
         assert!(line.starts_with("114 satoshis: "), "{line}");
         assert!(line.contains(why), "{line}");
+        for text in ["words", "key_id", "cHJlZml4", "c3VmZml4"] {
+            assert!(!line.contains(text), "{line}");
+            assert!(!answer.body.to_string().contains(text), "{answer:?}");
+        }
+        assert_eq!(
+            line.contains("the action was not aborted"),
+            why.contains("the action was not aborted"),
+            "{line}"
+        );
+        lines_are_bounded();
         assert_eq!(shop.pay(&payment).await.status, 409);
         assert_eq!(shop.wallet.refunds.borrow().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn what_the_storage_server_answered_a_payment_is_logged_by_its_kind() {
+    let coin = coin(OP_TRUE);
+    let long = || "words\n".repeat(20_000);
+    let refused = |code: &str| {
+        let data = json!({"code": code, "message": long()});
+        Err(json!({"code": -32602, "message": long(), "data": data}))
+    };
+    for (says, why) in [
+        (
+            Ok(json!({"accepted": false, "log": long()})),
+            "the storage server answered without a credit",
+        ),
+        (
+            refused("ERR_SPEND_REFUSED"),
+            "the storage server answered error -32602 (ERR_SPEND_REFUSED)",
+        ),
+        (refused("words"), "the storage server answered error -32602"),
+        (
+            Err(json!({"message": long()})),
+            "the storage server answered an error",
+        ),
+        (
+            Err(Value::Null),
+            "the storage server gave no answer this service can read",
+        ),
+    ] {
+        let shop = Shop::new(&coin);
+        let payment = shop.payment(&[&coin], PRICE).await;
+        shop.wallet_says(says);
+        let answer = shop.pay(&payment).await;
+        assert_eq!(answer.status, 503);
+        assert!(!answer.body.to_string().contains("words"), "{answer:?}");
+        let last = lines(&shop, &payment).pop().unwrap();
+        assert_eq!(last, ("payment.unconfirmed".into(), why.into()));
+        lines_are_bounded();
+    }
+}
+
+#[tokio::test]
+async fn the_error_of_the_work_is_one_bounded_line() {
+    let coin = coin(OP_TRUE);
+    let shop = Shop::new(&coin);
+    let payment = shop.payment(&[&coin], PRICE).await;
+    let failed = Err("upstream\nfailed ".repeat(10_000));
+    shop.sell(Some(payment.again()), failed).await;
+    let (event, detail) = lines(&shop, &payment).remove(1);
+    assert_eq!(event, "payment.work_failed");
+    assert!(detail.starts_with("upstream failed "), "{detail}");
+    lines_are_bounded();
+}
+
+#[tokio::test]
+async fn a_fault_of_this_service_is_logged_by_its_kind() {
+    let words = || "words\n".repeat(20_000);
+    for (err, line) in [
+        (
+            PaymentVerifyError::NoHeaderService,
+            "payment.misconfigured no header service is set: HEADERS or CHAINTRACKS_URL",
+        ),
+        (
+            PaymentVerifyError::BadWorkLimit { value: words() },
+            "payment.misconfigured PAYMENT_WORK_LIMIT is not a whole number above zero",
+        ),
+        (
+            PaymentVerifyError::KeyDerivation(words()),
+            "payment.misconfigured SERVER_PRIVATE_KEY gives no key",
+        ),
+        (
+            PaymentVerifyError::Source(words()),
+            "payment.misconfigured the payment's bytes could not be read",
+        ),
+        (
+            PaymentVerifyError::Unverifiable {
+                reason: UnverifiableReason::HeaderLookupFailed {
+                    height: 7,
+                    reason: words(),
+                },
+            },
+            "payment.header_service no answer for height 7",
+        ),
+        (
+            PaymentVerifyError::Unverifiable {
+                reason: UnverifiableReason::MiningContextUnavailable {
+                    offset: 1,
+                    txid: "ab".repeat(32),
+                    input: None,
+                    check: words(),
+                },
+            },
+            "payment.header_service no chain tip was named",
+        ),
+    ] {
+        let answer = refusal(&err);
+        assert!(!answer.body.to_string().contains("words"), "{answer:?}");
+        assert_eq!(last_line(), line);
+    }
+
+    let coin = coin(OP_TRUE);
+    let shop = Shop::new(&coin);
+    let payment = shop.payment(&[&coin], PRICE).await;
+    shop.claims.fail(true);
+    shop.pay(&payment).await;
+    assert_eq!(
+        last_line(),
+        "payment.ledger_unavailable CLAIMS did not take a claim: are its migrations applied?"
+    );
+}
+
+#[test]
+fn a_buyer_is_told_what_does_not_hold_in_this_doors_words() {
+    let words = || "words ".repeat(20_000);
+    let id = || "ab".repeat(32);
+    let unverifiable = |reason| PaymentVerifyError::Unverifiable { reason };
+    for (err, told) in [
+        (
+            PaymentVerifyError::WrongScript {
+                expected: words(),
+                actual: words(),
+            },
+            "does not pay this service's key",
+        ),
+        (
+            PaymentVerifyError::Underpaid {
+                satoshis: 5,
+                required: 9,
+            },
+            "holds 5 satoshis, and the price is 9",
+        ),
+        (
+            PaymentVerifyError::RootMismatch {
+                height: 7,
+                root: words(),
+            },
+            "at height 7 does not match the block header",
+        ),
+        (
+            unverifiable(UnverifiableReason::InvalidBeef {
+                offset: 12,
+                kind: "Truncated".into(),
+                reason: words(),
+            }),
+            "is invalid at byte 12",
+        ),
+        (
+            unverifiable(UnverifiableReason::SpendRefused {
+                offset: 1,
+                txid: id(),
+                input: Some(3),
+                why: words(),
+            }),
+            "input 3 of transaction abab",
+        ),
+        (
+            unverifiable(UnverifiableReason::WorkNotJudged {
+                offset: 1,
+                txid: id(),
+                input: None,
+                cause: words(),
+            }),
+            "once transaction abab",
+        ),
+        (
+            unverifiable(UnverifiableReason::NotJudged {
+                offset: 1,
+                txid: id(),
+                input: Some(3),
+                cause: "other",
+                detail: words(),
+            }),
+            "(other)",
+        ),
+        (
+            unverifiable(UnverifiableReason::MalformedTransaction(words())),
+            "could not be read",
+        ),
+        (
+            unverifiable(UnverifiableReason::KeyDerivation(words())),
+            "identity key",
+        ),
+    ] {
+        let answer = refusal(&err);
+        assert_eq!(
+            (answer.status, answer.body["code"].as_str().unwrap()),
+            err.response_class()
+        );
+        refused(&answer);
+        let text = answer.body["description"].as_str().unwrap();
+        assert!(text.contains(told), "{text}");
+        assert!(!answer.body.to_string().contains("words"), "{told}");
     }
 }
 
@@ -815,22 +1075,133 @@ fn sources(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+// Joined here, so that this file does not name them itself.
+const ISSUE: &str = concat!("issue_", "refund");
+const PAYOUT: &str = concat!("issue_", "refund_from_payment");
+const ACTIONS: [&str; 3] = [
+    concat!("create_", "action"),
+    concat!("sign_", "action"),
+    concat!("process_", "action"),
+];
+
+/// What `src/` may name of the adapter's `refund` module: what the one payout
+/// call needs, and the derivation these tests compare with.
+const REFUND_NAMES: [&str; 9] = [
+    PAYOUT,
+    "largest_full_refund",
+    "payment_refund_fee",
+    "recover_refund",
+    "refund_derivation",
+    "PaymentOutpoint",
+    "PaymentRefundError",
+    "RefundError",
+    "RefundInfo",
+];
+
+/// The words and signs of `source`, without its comment lines; `::` is one.
+fn tokens(source: &str) -> Vec<&str> {
+    let code = source.lines().filter(|line| !line.trim().starts_with("//"));
+    let mut found = Vec::new();
+    for mut rest in code.map(str::trim_start) {
+        while let Some(first) = rest.chars().next() {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let end = match first {
+                _ if word(first) => rest.find(|c| !word(c)).unwrap_or(rest.len()),
+                _ if rest.starts_with("::") => 2,
+                _ => first.len_utf8(),
+            };
+            found.push(&rest[..end]);
+            rest = rest[end..].trim_start();
+        }
+    }
+    found
+}
+
+/// What in `source` names a payout other than the one, or could give one
+/// another name.
+fn other_payouts(source: &str) -> Vec<String> {
+    let tokens = tokens(source);
+    let mut found = Vec::new();
+    let mut importing = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let rest = &tokens[i + 1..];
+        match *token {
+            "use" => {
+                importing = i == 0 || [";", "{", "}", "]", ")", "pub"].contains(&tokens[i - 1])
+            }
+            ";" => importing = false,
+            "refund" if rest.first() == Some(&"::") => {
+                // A group whole, or one name with what follows it: `as` is no name.
+                let group = rest.get(1) == Some(&"{");
+                let word = |token: &str| token == "*" || token.starts_with(char::is_alphabetic);
+                let named = rest[1..]
+                    .iter()
+                    .skip(group.into())
+                    .take_while(|token| match group {
+                        true => **token != "}",
+                        false => word(token),
+                    });
+                let other = named.filter(|name| **name != "," && !REFUND_NAMES.contains(name));
+                found.extend(other.map(|name| format!("{token}::{name}")));
+            }
+            "refund" if importing => found.push("the refund module".into()),
+            PAYOUT => {}
+            name if name.starts_with(ISSUE) => found.push(name.into()),
+            name if ACTIONS.iter().any(|action| name.starts_with(action)) => {
+                found.push(name.into());
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 #[test]
 fn the_one_payout_call_spends_the_payments_own_output() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let source = sources(&src).concat();
-    // Joined here, so that this test does not name them itself.
-    let named = |call: [&str; 2]| source.matches(&call.concat()).count();
-    for call in [
-        ["issue_", "refund("],
-        ["issue_", "refund_with"],
-        ["create_", "action"],
-        ["sign_", "action"],
-        ["process_", "action"],
-    ] {
-        assert_eq!(named(call), 0, "{}", call.concat());
+    let mut named = Vec::new();
+    for source in sources(&src) {
+        assert_eq!(other_payouts(&source), [""; 0]);
+        let tokens = tokens(&source);
+        let pairs = tokens.windows(2).filter(|pair| pair[0] == PAYOUT);
+        named.extend(pairs.map(|pair| pair[1].to_string()));
     }
-    assert_eq!(named(["issue_refund", "_from_payment("]), 1);
+    // Its import, and its one call.
+    assert_eq!(named, [",", "("]);
+}
+
+#[test]
+fn another_payout_is_found_whatever_name_it_is_given() {
+    // In capitals here, so that this file does not hold them itself.
+    for source in [
+        "USE ADAPTER::REFUND::ISSUE_REFUND AS PAY;",
+        "USE ADAPTER::{REFUND::{REFUNDINFO, ISSUE_REFUND AS PAY}, CORE};",
+        "USE ADAPTER::REFUND::ISSUE_REFUND_FROM_PAYMENT AS PAY;",
+        "USE ADAPTER::REFUND::{\n    RECOVER_REFUND,\n    ISSUE_REFUND_FROM_PAYMENT AS PAY,\n};",
+        "USE ADAPTER::REFUND::ISSUE_REFUND_WITH_OPTIONS;",
+        "USE ADAPTER::REFUND::ISSUE_REFUND_FROM_PAYMENT_WITH_SPEND;",
+        "USE ADAPTER::REFUND::SIGNER;",
+        "USE ADAPTER::REFUND::*;",
+        "USE ADAPTER::REFUND::RECOVER_REFUND AS READ;",
+        "USE ADAPTER::REFUND;",
+        "USE ADAPTER::REFUND AS MONEY;",
+        "USE ADAPTER::{REFUND AS MONEY, CORE};",
+        "USE ADAPTER::REFUND::{SELF AS MONEY};",
+        "LET PAY = ADAPTER::REFUND::ISSUE_REFUND;",
+        "ADAPTER::REFUND::ISSUE_REFUND::<> (KEY)",
+        "WALLET.CREATE_ACTION(ARGS)",
+    ] {
+        let source = source.to_lowercase();
+        assert_ne!(other_payouts(&source), [""; 0], "{source}");
+    }
+    for source in [
+        "USE ADAPTER::{REFUND::{RECOVER_REFUND, LARGEST_FULL_REFUND}, CORE AS C};",
+        "WALLET.REFUND(BUYER, PAID, SATOSHIS)",
+        "// USE THE REFUND AS SENT;",
+    ] {
+        let source = source.to_lowercase();
+        assert_eq!(other_payouts(&source), [""; 0], "{source}");
+    }
 }
 
 #[test]
@@ -1285,12 +1656,12 @@ mod signed {
             (
                 Refunding::AddsACoin,
                 1,
-                "unexpected createAction template: 2 inputs, not 1",
+                "the action the storage server built is not this refund, and was not signed",
             ),
             (
                 Refunding::AddsACharge,
                 1,
-                "unexpected createAction template: output 1 is not the server's change",
+                "the action the storage server built is not this refund, and was not signed",
             ),
         ] {
             let storage = Storage {

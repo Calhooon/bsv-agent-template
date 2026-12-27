@@ -16,6 +16,7 @@ use bsv_middleware_cloudflare::{
         auth::handle_cors_preflight, process_auth, sign_json_response, AuthMiddlewareOptions,
         AuthResult, AuthSession,
     },
+    AuthCloudflareError,
 };
 use bsv_sdk::primitives::PrivateKey;
 use bsv_sdk::wallet::ProtoWallet;
@@ -43,13 +44,16 @@ const _: () = assert!(PAID_ENDPOINT_PRICE > 0, "a paid route has a price");
 
 /// YOUR WORK GOES HERE. It runs once the buyer's payment is credited, with the
 /// body of their request. `Ok` is what they bought. `Err` refunds them the
-/// payment less the network fee; its text goes to your log. Do not put the
-/// request's own text in it: that log is what you settle payments from. Return
-/// `Err`, do not panic: a panic ends the request with no answer and no refund.
+/// payment less the network fee; its text goes to your log, cut to fit a line.
+/// Do not put the request's own text in it: that log is what you settle
+/// payments from. Return `Err`, do not panic: a panic ends the request with no
+/// answer and no refund.
 ///
 /// This example answers the deployment's `PAID_MESSAGE`, and fails without one.
 async fn paid_work(env: &Env, _request: Vec<u8>) -> std::result::Result<Value, String> {
-    let message = env.var("PAID_MESSAGE").map_err(|err| err.to_string())?;
+    let message = env
+        .var("PAID_MESSAGE")
+        .map_err(|_| "PAID_MESSAGE is not set")?;
     Ok(json!({ "message": message.to_string() }))
 }
 
@@ -109,7 +113,7 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
     let (caller, req, session, body) = match process_auth(req, &env, &options)
         .await
-        .map_err(|err| Error::from(err.to_string()))?
+        .map_err(|err| Error::from(sign_in_failure(&err)))?
     {
         AuthResult::Response(response) => return Ok(response),
         AuthResult::Authenticated {
@@ -145,20 +149,32 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 /// Every answer to an authenticated caller leaves here, signed.
 fn sign(answer: &Answer, session: &AuthSession) -> Result<Response> {
     sign_json_response(&answer.body, answer.status, &answer.headers, session)
-        .map_err(|err| Error::from(err.to_string()))
+        .map_err(|_| Error::from("an answer could not be signed"))
+}
+
+/// Why the middleware could not check who is asking, by its kind: an error's own
+/// text is never logged.
+fn sign_in_failure(err: &AuthCloudflareError) -> &'static str {
+    match err {
+        AuthCloudflareError::ConfigError(_) => {
+            "sign-in is not set up: check the AUTH_SESSIONS binding and SERVER_PRIVATE_KEY"
+        }
+        AuthCloudflareError::KvError(_) => "AUTH_SESSIONS did not answer",
+        _ => "a sign-in could not be checked",
+    }
 }
 
 fn server_key(env: &Env) -> Result<String> {
     env.secret("SERVER_PRIVATE_KEY")
         .map(|key| key.to_string())
-        .map_err(|err| Error::from(format!("SERVER_PRIVATE_KEY not set: {err}")))
+        .map_err(|_| Error::from("SERVER_PRIVATE_KEY is not set"))
 }
 
 /// What this agent sells, for clients that discover it. Update it with every
 /// endpoint you add, remove or change.
 fn manifest(server_key: &str) -> Result<Value> {
     let key = PrivateKey::from_hex(server_key)
-        .map_err(|err| Error::from(format!("Invalid server key: {err}")))?;
+        .map_err(|_| Error::from("SERVER_PRIVATE_KEY gives no key"))?;
     let server_identity = ProtoWallet::new(Some(key)).identity_key().to_hex();
     Ok(json!({
         "name": AGENT_NAME,
