@@ -989,6 +989,8 @@ mod signed {
         Refuses(&'static str),
         /// It adds a second coin of the wallet's and a charge of its own.
         AddsACoin,
+        /// It adds a charge of its own.
+        AddsACharge,
     }
 
     /// A stand-in for the storage server at `STORAGE_URL`: the adapter's own
@@ -1127,6 +1129,11 @@ mod signed {
                 coin["vin"] = 1.into();
                 coin["sourceTxid"] = "22".repeat(32).into();
                 inputs.push(coin);
+            }
+            if matches!(
+                self.refunding,
+                Refunding::AddsACoin | Refunding::AddsACharge
+            ) {
                 outputs.push(json!({"vout": 1, "satoshis": 50, "lockingScript": "51", "providedBy": "storage", "purpose": "storage-commission"}));
             }
             json!({
@@ -1279,6 +1286,11 @@ mod signed {
                 Refunding::AddsACoin,
                 1,
                 "unexpected createAction template: 2 inputs, not 1",
+            ),
+            (
+                Refunding::AddsACharge,
+                1,
+                "unexpected createAction template: output 1 is not the server's change",
             ),
         ] {
             let storage = Storage {
