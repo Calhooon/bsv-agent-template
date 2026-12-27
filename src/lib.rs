@@ -38,14 +38,14 @@ const _: () = assert!(
 const OPERATOR_CONTACT: &str = "operator@agent.example";
 
 /// Price of `/paid` in satoshis.
-const PAID_ENDPOINT_PRICE: u64 = 10;
+const PAID_ENDPOINT_PRICE: u64 = 100;
 const _: () = assert!(PAID_ENDPOINT_PRICE > 0, "a paid route has a price");
 
 /// YOUR WORK GOES HERE. It runs once the buyer's payment is credited, with the
-/// body of their request. `Ok` is what they bought. `Err` refunds them the whole
-/// payment; its text goes to your log. Do not put the request's own text in it:
-/// that log is what you settle payments from. Return `Err`, do not panic: a
-/// panic ends the request with no answer and no refund.
+/// body of their request. `Ok` is what they bought. `Err` refunds them the
+/// payment less the network fee; its text goes to your log. Do not put the
+/// request's own text in it: that log is what you settle payments from. Return
+/// `Err`, do not panic: a panic ends the request with no answer and no refund.
 ///
 /// This example answers the deployment's `PAID_MESSAGE`, and fails without one.
 async fn paid_work(env: &Env, _request: Vec<u8>) -> std::result::Result<Value, String> {
@@ -178,7 +178,7 @@ fn manifest(server_key: &str) -> Result<Value> {
                 "derivationPrefix": "string (base64 SHA-256 of 'bsv-middleware refund v1 prefix <txid>.0', <txid> being the payment's; not a nonce)",
                 "derivationSuffix": "string (base64 SHA-256 of 'bsv-middleware refund v1 suffix <txid>.0', <txid> being the payment's; not random)",
                 "senderIdentityKey": "string (66-char hex compressed pubkey)",
-                "satoshis": "integer (amount refunded)",
+                "satoshis": "integer (amount refunded: the payment less the network fee)",
                 "txid": "string (64-char hex transaction ID)"
             },
             "refundInternalization": {
@@ -253,12 +253,12 @@ fn manifest(server_key: &str) -> Result<Value> {
                     "supported": true,
                     "trigger": "service_failure",
                     "delivery": "inline",
-                    "description": "If the service fails after taking the payment, the signed error carries a 'refund' object to internalize. If the refund cannot be paid then, the signed ERR_SERVICE_FAILED_REFUND_FAILED says what is owed.",
+                    "description": "If the service fails after taking the payment, the signed error carries a 'refund' object to internalize: the payment less the network fee, from the payment's own output. If the refund cannot be paid then, the signed ERR_SERVICE_FAILED_REFUND_FAILED says what is owed.",
                     "errorCodes": ["ERR_SERVICE_FAILED_REFUND_ISSUED"],
                     "responseField": "refund"
                 },
                 "description": format!(
-                    "Paid endpoint requiring BRC-31 auth + {} satoshi BRC-29 payment. Returns the result of the work and a receipt, and refunds the payment if the work fails.",
+                    "Paid endpoint requiring BRC-31 auth + {} satoshi BRC-29 payment. Returns the result of the work and a receipt, and refunds the payment, less the network fee, if the work fails.",
                     PAID_ENDPOINT_PRICE
                 ),
                 "input": {
