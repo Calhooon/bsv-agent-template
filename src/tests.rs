@@ -21,3 +21,9 @@ fn an_agent_name_the_ledger_refuses_does_not_build() {
         assert_eq!(is_ledger_label(&format!("a{c}")), taken, "{c:?}");
     }
 }
+
+#[test]
+fn a_key_that_cannot_be_used_is_told_without_its_text() {
+    let err = manifest("not a key").unwrap_err().to_string();
+    assert_eq!(err, "SERVER_PRIVATE_KEY gives no key");
+}

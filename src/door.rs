@@ -80,7 +80,7 @@ impl Answer {
 
 /// Sell one piece of work for `price` satoshis. `work` runs only once the
 /// payment is credited; its `Err` refunds the buyer, and its text goes to the
-/// log, not to the buyer.
+/// log, cut to a line's length, not to the buyer.
 pub async fn sell<F, Fut>(
     req: &Request,
     body: Vec<u8>,
@@ -113,7 +113,7 @@ where
     }
     let claims = match env.d1("CLAIMS") {
         Ok(claims) => claims,
-        Err(err) => return ledger_unavailable(&err.to_string()),
+        Err(_) => return ledger_unavailable("no D1 database is bound as CLAIMS"),
     };
     let door = Door {
         key,
@@ -177,7 +177,7 @@ impl Payment {
         };
         let split = split_multipart_payment(req, body).map_err(|err| match err {
             AuthCloudflareError::MalformedPayment(why) => malformed(why),
-            err => malformed(format!("The request body could not be read: {err}.")),
+            _ => malformed("The request body could not be read.".into()),
         })?;
         let header = req.headers().get(payment_headers::PAYMENT).ok().flatten();
         let (prefix, suffix, transaction) = match (header, split.payment) {
@@ -313,6 +313,100 @@ fn not_sent(err: &PaymentRefundError) -> bool {
     )
 }
 
+/// Why a refund was not paid, by its kind: numbers, txids and the adapter's
+/// typed reasons, in this door's words. An error's own text can hold the
+/// payment's derivation or a storage server's answer, and is never logged.
+fn refund_failure(err: &PaymentRefundError) -> String {
+    let (why, text) = match err {
+        PaymentRefundError::InvalidOutpoint(_) => ("the payment's txid is not one".into(), ""),
+        PaymentRefundError::ZeroAmount => ("a refund of zero satoshis".into(), ""),
+        PaymentRefundError::AboveLargest { asked, largest } => (
+            format!(
+                "a refund of {asked} satoshis is above the largest for this payment, {largest}"
+            ),
+            "",
+        ),
+        PaymentRefundError::InputUnavailable { .. } => {
+            let reason = err.input_unavailable_reason();
+            let reason = reason.map(|reason| format!(" ({})", reason.as_str()));
+            let reason = reason.unwrap_or_default();
+            (format!("the payment output is unavailable{reason}"), "")
+        }
+        PaymentRefundError::NamedInputsShort { .. } => (
+            "the payment output does not cover the refund and the fee".into(),
+            "",
+        ),
+        PaymentRefundError::UnexpectedTemplate(text) => (
+            "the action the storage server built is not this refund, and was not signed".into(),
+            text.as_str(),
+        ),
+        PaymentRefundError::NotSent { txid, debug } => (
+            format!("the signed refund {txid} did not check, and was not sent"),
+            debug.as_str(),
+        ),
+        PaymentRefundError::ProcessAction { txid, .. } => (
+            format!("the storage server did not confirm refund {txid}"),
+            "",
+        ),
+        PaymentRefundError::SendFailed { txid, .. } => (
+            format!("the storage server answered refund {txid} as failed"),
+            "",
+        ),
+        PaymentRefundError::Refund(err) => match err {
+            RefundError::KeyDerivation(_) => ("SERVER_PRIVATE_KEY gave no key for it".into(), ""),
+            RefundError::CreateAction(text) => (
+                "the storage server did not build the refund".into(),
+                text.as_str(),
+            ),
+            RefundError::Signing(text) => ("the refund was not signed".into(), text.as_str()),
+            RefundError::ProcessAction(_) => {
+                ("the storage server did not confirm the refund".into(), "")
+            }
+            RefundError::BeefConstruction(_) => (
+                "the refund's transaction could not be put together".into(),
+                "",
+            ),
+        },
+        _ => ("the failure is not one this door knows".into(), ""),
+    };
+    // The adapter says in its text alone that the action still stands.
+    let stands = ["the action was not aborted", "no abort was sent"];
+    if stands.iter().any(|words| text.contains(words)) {
+        return format!("{why}; the action was not aborted");
+    }
+    why
+}
+
+/// Why the storage server gave no credit, by its kind, as [`refund_failure`].
+fn storage_failure(err: &StorageCallError) -> String {
+    let answer = match err {
+        StorageCallError::Answered(answer) => answer,
+        StorageCallError::NoAnswer(err) => {
+            let why = match err {
+                AuthCloudflareError::ConfigError(_) => "SERVER_PRIVATE_KEY gives no key",
+                AuthCloudflareError::InvalidAuthentication(_) => {
+                    "the storage server's answer is not signed as its own"
+                }
+                _ => "the storage server gave no answer this service can read",
+            };
+            return why.into();
+        }
+    };
+    let Some(number) = answer.code else {
+        return "the storage server answered an error".into();
+    };
+    let known = [
+        "ERR_TX_REFUSED",
+        node_word::SPEND_REFUSED_CODE,
+        node_word::NOT_JUDGED_CODE,
+        node_word::NOT_FINAL_CODE,
+        node_word::IMMATURE_COINBASE_CODE,
+    ];
+    let code = known.iter().find(|code| answer.data_code() == Some(code));
+    let code = code.map(|code| format!(" ({code})")).unwrap_or_default();
+    format!("the storage server answered error {number}{code}")
+}
+
 fn open(key: &str) -> Result<ProtoWallet, PaymentVerifyError> {
     PrivateKey::from_hex(key)
         .map(|key| ProtoWallet::new(Some(key)))
@@ -422,7 +516,9 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             .claims
             .take_prefix(&payment.prefix, &paid.txid, AGENT_NAME)
             .await
-            .map_err(|err| ledger_unavailable(&err.to_string()))?;
+            .map_err(|_| {
+                ledger_unavailable("CLAIMS did not take a claim: are its migrations applied?")
+            })?;
         let (claim, hold) = match take {
             PrefixTake::Held { claim, hold } => (claim, hold),
             PrefixTake::NotHeld(PrefixClaim::OtherTransaction) => {
@@ -454,13 +550,14 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             return Err(already_presented(&paid.txid));
         }
         let why = match answer {
-            Ok(answer) => format!("not a credit: {answer}"),
-            Err(err) => err.to_string(),
+            Ok(_) => "the storage server answered without a credit".into(),
+            Err(err) => storage_failure(&err),
         };
         self.log("unconfirmed", &paid.txid, &why);
         // Frees this attempt alone; the quote stays bound to this transaction.
-        if let Err(err) = self.claims.release_hold(hold).await {
-            self.log("claim_not_released", &paid.txid, &err.to_string());
+        if self.claims.release_hold(hold).await.is_err() {
+            let why = "CLAIMS did not confirm the release";
+            self.log("claim_not_released", &paid.txid, why);
         }
         let mut answer = Answer::error(
             503,
@@ -524,12 +621,7 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
                 "The refund was started and is not confirmed, so it is still owed to you.",
             )
         };
-        let reason = match err.input_unavailable_reason() {
-            Some(reason) => format!(" ({})", reason.as_str()),
-            None => String::new(),
-        };
-        // One line, whatever the storage server's words hold.
-        let why = format!("{err}{reason}").replace(char::is_control, " ");
+        let why = refund_failure(&err);
         self.log(event, &paid.txid, &format!("{satoshis} satoshis: {why}"));
         not_refunded(
             &paid.txid,
@@ -605,20 +697,29 @@ fn refusal(err: &PaymentVerifyError) -> Answer {
     let (status, code) = err.response_class();
     let answer = |description: String| Answer::error(status, code, description);
     match err {
-        PaymentVerifyError::NoHeaderService
-        | PaymentVerifyError::BadWorkLimit { .. }
-        | PaymentVerifyError::KeyDerivation(_)
-        | PaymentVerifyError::Source(_) => misconfigured(&err.to_string()),
+        PaymentVerifyError::NoHeaderService => {
+            misconfigured("no header service is set: HEADERS or CHAINTRACKS_URL")
+        }
+        PaymentVerifyError::BadWorkLimit { .. } => {
+            misconfigured("PAYMENT_WORK_LIMIT is not a whole number above zero")
+        }
+        PaymentVerifyError::KeyDerivation(_) => misconfigured("SERVER_PRIVATE_KEY gives no key"),
+        PaymentVerifyError::Source(_) => misconfigured("the payment's bytes could not be read"),
         PaymentVerifyError::Unverifiable { reason } if reason.is_server_side() => {
-            log(&format!("payment.header_service {reason}"));
+            let why = match reason {
+                UnverifiableReason::HeaderLookupFailed { height, .. } => {
+                    format!("no answer for height {height}")
+                }
+                _ => "no chain tip was named".into(),
+            };
+            log(&format!("payment.header_service {why}"));
             answer("The payment could not be checked against block headers just now. Nothing was taken and the price stands. Present the same payment again shortly; do not pay again.".into())
                 .retryable()
         }
         PaymentVerifyError::Unverifiable { reason } => unverified(err, reason),
-        PaymentVerifyError::RootMismatch { .. } => answer(format!("{err}. Nothing was taken. Present the same payment again with a current merkle proof; do not pay again.")),
-        PaymentVerifyError::WrongScript { .. } | PaymentVerifyError::Underpaid { .. } => {
-            answer(format!("{err}. Nothing was taken. {ASK_OPERATOR}"))
-        }
+        PaymentVerifyError::RootMismatch { height, .. } => answer(format!("The payment's merkle proof at height {height} does not match the block header. Nothing was taken. Present the same payment again with a current merkle proof; do not pay again.")),
+        PaymentVerifyError::WrongScript { .. } => answer(format!("The payment's output {PAID_OUTPUT} does not pay this service's key for this quote. Nothing was taken. {ASK_OPERATOR}")),
+        PaymentVerifyError::Underpaid { satoshis, required } => answer(format!("The payment's output holds {satoshis} satoshis, and the price is {required}. Nothing was taken. {ASK_OPERATOR}")),
     }
 }
 
@@ -634,13 +735,55 @@ fn misconfigured(why: &str) -> Answer {
 
 const ASK_OPERATOR: &str = "Do not pay again on this answer: keep this payment, with its derivation prefix and suffix, and ask the operator of this service (`contact` in its manifest).";
 
+/// What does not hold in a payment, or was not judged, in this door's words
+/// where the reason carries another's text.
+fn found(reason: &UnverifiableReason) -> String {
+    let script = |txid: &str, input: &Option<u32>| match input {
+        Some(input) => format!("input {input} of transaction {txid}"),
+        None => format!("transaction {txid}"),
+    };
+    match reason {
+        UnverifiableReason::InvalidBeef { offset, kind, .. } => {
+            format!("The payment's BEEF is invalid at byte {offset} ({kind})")
+        }
+        UnverifiableReason::SpendRefused { txid, input, .. } => {
+            let spend = script(txid, input);
+            format!("The payment does not hold: {spend} does not spend its coin")
+        }
+        UnverifiableReason::WorkNotJudged { txid, input, .. } => {
+            let spend = script(txid, input);
+            format!("Not judged: {spend} needs more work than this service does for a payment, which is no verdict on it. Present the same payment again once transaction {txid} is mined, with its merkle proof; do not pay again")
+        }
+        UnverifiableReason::NotJudged {
+            txid, input, cause, ..
+        } => {
+            let spend = script(txid, input);
+            format!("Not judged ({cause}): {spend}. This is no verdict on the payment; do not pay again")
+        }
+        UnverifiableReason::MalformedTransaction(_) => {
+            "The payment's transaction could not be read".into()
+        }
+        UnverifiableReason::KeyDerivation(_) => {
+            "The sender's identity key gives no key to check the payment with".into()
+        }
+        // Numbers, txids and the adapter's fixed words.
+        UnverifiableReason::MemoryNotJudged { .. }
+        | UnverifiableReason::SizeNotJudged { .. }
+        | UnverifiableReason::NoTransaction
+        | UnverifiableReason::OutputMissing { .. }
+        | UnverifiableReason::NoProof { .. }
+        | UnverifiableReason::NotAtomic => reason.to_string(),
+        _ => "The payment could not be verified".into(),
+    }
+}
+
 /// A payment that is not proven good: either this service did not judge it
 /// (413 and 422, no verdict on the payment), or what was sent does not hold.
 fn unverified(err: &PaymentVerifyError, reason: &UnverifiableReason) -> Answer {
     let (status, code) = err.response_class();
     let node = reason.node_answer();
     let advice = if reason.is_size_decline() || reason.is_memory_decline() {
-        // The reason's own text says when to present the payment again.
+        // The reason's text says when to present the payment again.
         "Nothing was taken.".into()
     } else if let Some(node) = &node {
         match node.code {
@@ -653,7 +796,7 @@ fn unverified(err: &PaymentVerifyError, reason: &UnverifiableReason) -> Answer {
     } else {
         "Nothing was taken. Present the same payment again, whole, as the wallet's createAction returned it; do not pay again.".into()
     };
-    let reason_text = reason.to_string();
+    let reason_text = found(reason);
     let text = reason_text.trim_end_matches('.');
     let mut answer = Answer::error(status, code, format!("{text}. {advice}"));
     if let Some(Value::Object(limit)) = err
@@ -676,9 +819,16 @@ fn unverified(err: &PaymentVerifyError, reason: &UnverifiableReason) -> Answer {
     answer
 }
 
+/// The most characters of one line of the log.
+const LINE: usize = 512;
+
+/// Every line of the door's leaves here: one line, of at most [`LINE`]
+/// characters.
 fn log(line: &str) {
+    let line: String = line.chars().take(LINE).collect();
+    let line = line.replace(char::is_control, " ");
     #[cfg(test)]
-    tests::LOGGED.with_borrow_mut(|lines| lines.push(line.into()));
+    tests::LOGGED.with_borrow_mut(|lines| lines.push(line.clone()));
     #[cfg(target_arch = "wasm32")]
     worker::console_log!("{line}");
     #[cfg(not(any(test, target_arch = "wasm32")))]

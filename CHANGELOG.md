@@ -8,6 +8,7 @@
 - A payment at or under the network fee is not refunded: the answer says so, with `owed_sats` 0, and the log has `payment.not_refundable`.
 - The example price is 100 satoshis: a refund of it returns 77.
 - The `payment.refunded` line is the refund's txid, the amount returned and the network fee. A refund's receipt is found by `recover_refund`; one sent before this version, by `recover_refund_by_derivation`.
+- The log names a failure by its kind, in lines of at most 512 characters: never an error's own text or a storage server's answer. A buyer's answer says what did not hold in the door's own words, with the same status, code and fields.
 
 Upgrading a fork: take the new `src/door.rs`, set `STORAGE_URL` in it to a storage server that sends such a refund, and set your price well above the network fee.
 
@@ -21,6 +22,8 @@ Upgrading a fork: take the new `src/door.rs`, set `STORAGE_URL` in it to a stora
 - From the adapter: a call to your header service ends within 10 seconds, after which the payment is not judged and nothing is taken; and a sign-in header or handshake past the adapter's size bounds is a 400 `ERR_AUTH_MALFORMED`.
 
 Upgrading a fork: take the new `Cargo.toml`, `Cargo.lock` and `src/door.rs`, and add `STORAGE_CHARGE_CAP` to `[vars]` in your `wrangler.toml`. On the default storage server set it at or above what that server takes (the README's step 4), or refunds are owed and not sent.
+
+Superseded by the entry above: a refund carries no storage charge, whatever the cap is set to.
 
 ## 0.8.4 line - 2026-12-24
 
