@@ -17,8 +17,8 @@ use bsv_middleware_cloudflare::{
     middleware::payment::payment_headers,
     payment_work_limit,
     refund::{
-        issue_refund_with_options, recover_refund_by_derivation, refund_derivation,
-        PaymentOutpoint, RefundError, RefundInfo, RefundOptions, RefundSpend,
+        issue_refund_from_payment, largest_full_refund, payment_refund_fee, recover_refund,
+        PaymentOutpoint, PaymentRefundError, RefundError, RefundInfo,
     },
     split_multipart_payment,
     types::BsvPayment,
@@ -108,10 +108,9 @@ where
         Ok(limit) => limit,
         Err(err) => return refusal(&err),
     };
-    let charge_cap = match storage_charge_cap(setting(env, "STORAGE_CHARGE_CAP").as_deref()) {
-        Ok(cap) => cap,
-        Err(answer) => return answer,
-    };
+    if let Err(answer) = storage_charge_cap(setting(env, "STORAGE_CHARGE_CAP").as_deref()) {
+        return answer;
+    }
     let claims = match env.d1("CLAIMS") {
         Ok(claims) => claims,
         Err(err) => return ledger_unavailable(&err.to_string()),
@@ -123,7 +122,7 @@ where
         work_limit,
         headers,
         claims: D1PrefixStore(&claims),
-        wallet: StorageWallet { key, charge_cap },
+        wallet: StorageWallet { key },
     };
     door.sell(payment, || work(body)).await
 }
@@ -215,18 +214,18 @@ impl Payment {
 /// The agent's wallet: the two calls that move coins.
 trait Wallet {
     async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError>;
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError>;
+    /// Pays `satoshis` back to the buyer out of the payment's own output.
+    async fn refund(
+        &self,
+        buyer: &str,
+        paid: &VerifiedPayment,
+        satoshis: u64,
+    ) -> Result<RefundInfo, PaymentRefundError>;
 }
-
-/// A refund's receipt and what else it spent, where the send's own answer said.
-type Refunded = (RefundInfo, Option<RefundSpend>);
 
 /// The wallet at [`STORAGE_URL`], opened with the agent's key.
 struct StorageWallet<'a> {
     key: &'a str,
-    /// The most satoshis of the storage server's own charge that one refund may
-    /// pay. With none, a charge is refused.
-    charge_cap: Option<u64>,
 }
 
 impl Wallet for StorageWallet<'_> {
@@ -257,42 +256,61 @@ impl Wallet for StorageWallet<'_> {
             .await
     }
 
-    /// Pays the buyer from the agent's coins. The client signs the refund, the
-    /// wallet's own change, and one charge of the storage server's within
-    /// `charge_cap`: nothing else. The refund's derivation follows
-    /// from the payment alone, so its receipt can be rebuilt when the answer to
-    /// the send is lost.
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
-        let (prefix, suffix) = refund_derivation(&PaymentOutpoint {
+    /// One transaction whose only input is the payment's own output: the client
+    /// signs no other. Its derivation follows from the payment alone, so its
+    /// receipt can be rebuilt when the answer to the send is lost.
+    async fn refund(
+        &self,
+        buyer: &str,
+        paid: &VerifiedPayment,
+        satoshis: u64,
+    ) -> Result<RefundInfo, PaymentRefundError> {
+        let payment = PaymentOutpoint {
             txid: paid.txid.clone(),
             vout: PAID_OUTPUT,
-        });
+        };
         let url = Some(STORAGE_URL);
-        let mut options = RefundOptions::new();
-        if let Some(cap) = self.charge_cap {
-            options = options.with_storage_charge_cap(cap);
-        }
-        let sent = issue_refund_with_options(
+        let sent = issue_refund_from_payment(
             self.key,
             buyer,
+            &payment,
             paid.satoshis,
+            satoshis,
             "Refund: the service failed",
+            AGENT_NAME,
             url,
-            &prefix,
-            &suffix,
-            &options,
         )
         .await;
-        let why = match sent {
-            Ok(sent) => return Ok((sent.refund, Some(sent.spend))),
-            Err(RefundError::ProcessAction(why)) => why,
-            Err(err) => return Err(err),
-        };
-        match recover_refund_by_derivation(self.key, buyer, &prefix, &suffix, url).await {
-            Ok(Some(receipt)) => Ok((receipt, None)),
-            _ => Err(RefundError::ProcessAction(why)),
+        let Err(err) = sent else { return sent };
+        if not_sent(&err) {
+            return Err(err);
+        }
+        match recover_refund(self.key, buyer, &payment, url).await {
+            Ok(Some(receipt)) => Ok(receipt),
+            _ => Err(err),
         }
     }
+}
+
+/// Whether a refund that failed was surely not sent. An error a later version
+/// of the adapter adds may have been.
+fn not_sent(err: &PaymentRefundError) -> bool {
+    matches!(
+        err,
+        PaymentRefundError::InvalidOutpoint(_)
+            | PaymentRefundError::ZeroAmount
+            | PaymentRefundError::AboveLargest { .. }
+            | PaymentRefundError::InputUnavailable { .. }
+            | PaymentRefundError::UnexpectedTemplate(_)
+            | PaymentRefundError::NotSent { .. }
+            | PaymentRefundError::NamedInputsShort { .. }
+            | PaymentRefundError::Refund(
+                RefundError::KeyDerivation(_)
+                    | RefundError::CreateAction(_)
+                    | RefundError::Signing(_)
+                    | RefundError::BeefConstruction(_)
+            )
+    )
 }
 
 fn open(key: &str) -> Result<ProtoWallet, PaymentVerifyError> {
@@ -454,17 +472,32 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
         Err(answer)
     }
 
-    /// Refund a credited payment whose work failed. The payment's claim is
+    /// Refund a credited payment whose work failed: the payment less the network
+    /// fee, out of its own output and no other coin. The payment's claim is
     /// never released after a credit, so this runs once for a payment.
     async fn give_back(&self, paid: &VerifiedPayment) -> Answer {
-        let err = match self.wallet.refund(self.buyer, paid).await {
-            Ok((refund, spend)) => {
-                let beside = beside(&refund, spend.as_ref());
-                self.log("refunded", &paid.txid, &format!("{} {beside}", refund.txid));
+        let fee = payment_refund_fee();
+        let satoshis = largest_full_refund(paid.satoshis);
+        if satoshis == 0 {
+            let why = format!(
+                "the payment of {} satoshis does not cover the network fee of a refund, {fee} satoshis",
+                paid.satoshis
+            );
+            self.log("not_refundable", &paid.txid, &why);
+            return not_refunded(
+                &paid.txid,
+                0,
+                format!("Nothing was refunded: {why}. Do not pay again for the same request: ask the operator of this service (`contact` in its manifest) about it."),
+            );
+        }
+        let err = match self.wallet.refund(self.buyer, paid, satoshis).await {
+            Ok(refund) => {
+                let detail = format!("{} {} satoshis fee={fee}", refund.txid, refund.satoshis);
+                self.log("refunded", &paid.txid, &detail);
                 let mut answer = Answer::error(
                     500,
                     "ERR_SERVICE_FAILED_REFUND_ISSUED",
-                    "The service failed after your payment was taken, and the whole payment is refunded. Internalize the transaction in `refund`.",
+                    format!("The service failed after your payment was taken, and the payment is refunded, less the network fee of {fee} satoshis. Internalize the transaction in `refund`."),
                 );
                 answer.body["txid"] = paid.txid.clone().into();
                 answer.body["refund"] = json!({
@@ -479,33 +512,30 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
             }
             Err(err) => err,
         };
-        let (event, state) = match &err {
-            // It may have been sent: never logged as one that was not.
-            RefundError::ProcessAction(_) => (
-                "refund_unconfirmed",
-                "The refund was started and is not confirmed, so it is still owed to you.",
-            ),
-            RefundError::KeyDerivation(_)
-            | RefundError::CreateAction(_)
-            | RefundError::Signing(_)
-            | RefundError::BeefConstruction(_) => (
+        let (event, state) = if not_sent(&err) {
+            (
                 "refund_owed",
                 "The refund could not be paid now, and is owed to you.",
-            ),
+            )
+        } else {
+            // It may have been sent: never logged as one that was not.
+            (
+                "refund_unconfirmed",
+                "The refund was started and is not confirmed, so it is still owed to you.",
+            )
         };
-        self.log(
-            event,
+        let reason = match err.input_unavailable_reason() {
+            Some(reason) => format!(" ({})", reason.as_str()),
+            None => String::new(),
+        };
+        // One line, whatever the storage server's words hold.
+        let why = format!("{err}{reason}").replace(char::is_control, " ");
+        self.log(event, &paid.txid, &format!("{satoshis} satoshis: {why}"));
+        not_refunded(
             &paid.txid,
-            &format!("{} satoshis: {}", paid.satoshis, not_refunded(&err)),
-        );
-        let mut answer = Answer::error(
-            500,
-            "ERR_SERVICE_FAILED_REFUND_FAILED",
-            format!("The service failed after your payment was taken. {state} Do not pay again: keep this signed answer and claim the refund from the operator of this service (`contact` in its manifest)."),
-        );
-        answer.body["txid"] = paid.txid.clone().into();
-        answer.body["owed_sats"] = paid.satoshis.into();
-        answer
+            satoshis,
+            format!("{state} Do not pay again: keep this signed answer and claim the refund from the operator of this service (`contact` in its manifest)."),
+        )
     }
 
     /// One line for the operator, in the Worker's log. The README's "Settling
@@ -518,41 +548,17 @@ impl<H: HeaderService, C: PaymentPrefixStore, W: Wallet> Door<'_, H, C, W> {
     }
 }
 
-/// What left the wallet beside a refund, for the log. A receipt that was
-/// recovered does not tell the storage server's charge from the change.
-fn beside(refund: &RefundInfo, spend: Option<&RefundSpend>) -> String {
-    if let Some(spend) = spend {
-        let charge = match &spend.charge {
-            Some(charge) => format!("{} ({:?})", charge.satoshis, charge.purpose),
-            None => "0".into(),
-        };
-        return format!(
-            "fee={} storage_charge={charge} change={} change_outputs={}",
-            spend.fee,
-            spend.change,
-            spend.change_outputs.len()
-        );
-    }
-    match refund.beside_refund() {
-        Some(read) => format!(
-            "fee={} storage_charge_and_change={}",
-            read.fee, read.other_outputs
-        ),
-        None => "fee, storage charge and change not known".into(),
-    }
-}
-
-/// Why a refund was not made, for the log: the rule, where the client did not
-/// sign what the storage server built.
-fn not_refunded(err: &RefundError) -> String {
-    let Some(refused) = err.refused_action() else {
-        return err.to_string();
-    };
-    let aborted = match refused.abort_error {
-        None => "the action was aborted".into(),
-        Some(why) => format!("the action was not aborted: {why:?}"),
-    };
-    format!("{}; nothing was signed, and {aborted}", refused.rule)
+/// The answer to a credited payment whose work failed and whose refund the buyer
+/// does not hold; `owed` satoshis of it are due to them.
+fn not_refunded(txid: &str, owed: u64, state: String) -> Answer {
+    let mut answer = Answer::error(
+        500,
+        "ERR_SERVICE_FAILED_REFUND_FAILED",
+        format!("The service failed after your payment was taken. {state}"),
+    );
+    answer.body["txid"] = txid.into();
+    answer.body["owed_sats"] = owed.into();
+    answer
 }
 
 fn served(paid: &VerifiedPayment, result: Value) -> Answer {

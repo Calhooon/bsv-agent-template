@@ -5,7 +5,7 @@ use super::*;
 use bsv_middleware_cloudflare::{
     core::{store::MemoryStore, MerkleRoot, ServiceError},
     expected_brc29_locking_script,
-    refund::{RefusedAction, RefusedRule},
+    refund::refund_derivation,
     ErrorAnswer, UrlHeaderService,
 };
 use bsv_sdk::primitives::{sha256, sha256d, to_base64};
@@ -66,9 +66,10 @@ impl HeaderService for Headers {
 /// Answers `says` to each take, and counts what it is asked.
 struct FakeWallet {
     says: RefCell<Result<Value, Value>>,
-    refund_fails: RefCell<Option<RefundError>>,
+    refund_fails: RefCell<Option<PaymentRefundError>>,
     takes: Cell<u32>,
-    refunds: RefCell<Vec<u64>>,
+    /// The payment each refund spends, what it holds, and what it returns.
+    refunds: RefCell<Vec<(String, u64, u64)>>,
 }
 
 impl Wallet for FakeWallet {
@@ -82,21 +83,24 @@ impl Wallet for FakeWallet {
         })
     }
 
-    async fn refund(&self, _buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
-        self.refunds.borrow_mut().push(paid.satoshis);
+    async fn refund(
+        &self,
+        _buyer: &str,
+        paid: &VerifiedPayment,
+        satoshis: u64,
+    ) -> Result<RefundInfo, PaymentRefundError> {
+        let asked = (paid.txid.clone(), paid.satoshis, satoshis);
+        self.refunds.borrow_mut().push(asked);
         match self.refund_fails.take() {
             Some(err) => Err(err),
-            None => {
-                let receipt = RefundInfo {
-                    transaction: "refund-beef".into(),
-                    derivation_prefix: "refund-prefix".into(),
-                    derivation_suffix: "refund-suffix".into(),
-                    sender_identity_key: "server".into(),
-                    satoshis: paid.satoshis,
-                    txid: "refund-txid".into(),
-                };
-                Ok((receipt, None))
-            }
+            None => Ok(RefundInfo {
+                transaction: "refund-beef".into(),
+                derivation_prefix: "refund-prefix".into(),
+                derivation_suffix: "refund-suffix".into(),
+                sender_identity_key: "server".into(),
+                satoshis,
+                txid: "refund-txid".into(),
+            }),
         }
     }
 }
@@ -134,10 +138,19 @@ impl Shop {
     }
 
     async fn sell(&self, payment: Option<Payment>, work: Result<Value, String>) -> Answer {
+        self.sell_at(PRICE, payment, work).await
+    }
+
+    async fn sell_at(
+        &self,
+        price: u64,
+        payment: Option<Payment>,
+        work: Result<Value, String>,
+    ) -> Answer {
         let door = Door {
             key: &self.key,
             buyer: &self.buyer,
-            price: PRICE,
+            price,
             work_limit: self.work_limit,
             headers: &self.headers,
             claims: Claims(&self.claims),
@@ -187,8 +200,13 @@ impl Wallet for &FakeWallet {
     async fn take(&self, buyer: &str, payment: Payment) -> Result<Value, StorageCallError> {
         (**self).take(buyer, payment).await
     }
-    async fn refund(&self, buyer: &str, paid: &VerifiedPayment) -> Result<Refunded, RefundError> {
-        (**self).refund(buyer, paid).await
+    async fn refund(
+        &self,
+        buyer: &str,
+        paid: &VerifiedPayment,
+        satoshis: u64,
+    ) -> Result<RefundInfo, PaymentRefundError> {
+        (**self).refund(buyer, paid, satoshis).await
     }
 }
 
@@ -624,7 +642,7 @@ async fn a_payment_the_wallet_held_before_this_door_saw_it_is_not_a_credit() {
 
 // (f), points 3 and 4
 #[tokio::test]
-async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
+async fn work_that_fails_after_a_credit_refunds_the_payment_less_the_fee_once() {
     let coin = coin(OP_TRUE);
     let shop = Shop::new(&coin);
     let payment = shop.payment(&[&coin], 137).await;
@@ -633,6 +651,11 @@ async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
     assert_eq!(answer.status, 500);
     assert_eq!(answer.body["code"], "ERR_SERVICE_FAILED_REFUND_ISSUED");
     assert_eq!(answer.body["txid"], payment.txid());
+    let text = answer.body["description"].as_str().unwrap();
+    assert!(
+        text.contains("less the network fee of 23 satoshis"),
+        "{text}"
+    );
     assert_eq!(
         answer.body["refund"],
         json!({
@@ -640,7 +663,7 @@ async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
             "derivationPrefix": "refund-prefix",
             "derivationSuffix": "refund-suffix",
             "senderIdentityKey": "server",
-            "satoshis": 137,
+            "satoshis": 114,
             "txid": "refund-txid"
         })
     );
@@ -653,31 +676,109 @@ async fn work_that_fails_after_a_credit_refunds_the_whole_payment_once() {
             "payment.refunded"
         ]
     );
+    let (_, line) = lines(&shop, &payment).pop().unwrap();
+    assert_eq!(line, "refund-txid 114 satoshis fee=23");
     assert_eq!(shop.pay(&payment).await.status, 409);
-    assert_eq!(*shop.wallet.refunds.borrow(), [137]);
+    assert_eq!(*shop.wallet.refunds.borrow(), [(payment.txid(), 137, 114)]);
+}
+
+#[test]
+fn the_shipped_price_carries_its_refund() {
+    assert_eq!(largest_full_refund(100), 77);
+    // A fork sets its own price: the README says what it should stand above.
+    let readme = include_str!("../README.md");
+    let fee = format!("{} satoshis today", payment_refund_fee());
+    assert!(readme.contains(&fee), "the README names the fee: {fee}");
+}
+
+#[tokio::test]
+async fn a_payment_the_network_fee_takes_whole_is_told_that_nothing_was_refunded() {
+    let coin = coin(OP_TRUE);
+    let fee = payment_refund_fee();
+    for paid in [1, fee] {
+        let shop = Shop::new(&coin);
+        let payment = shop.payment(&[&coin], paid).await;
+        let failed = Err("failed".into());
+        let answer = shop.sell_at(1, Some(payment.again()), failed).await;
+        assert_eq!(
+            refused(&answer),
+            is(500, "ERR_SERVICE_FAILED_REFUND_FAILED")
+        );
+        let why =
+            format!("the payment of {paid} satoshis does not cover the network fee of a refund, {fee} satoshis");
+        let text = answer.body["description"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("Nothing was refunded: {why}.")),
+            "{text}"
+        );
+        assert!(!text.contains("again shortly"), "{text}");
+        assert_eq!(answer.body["owed_sats"], 0);
+        assert!(answer.body.get("retryable").is_none());
+        assert!(shop.wallet.refunds.borrow().is_empty());
+        let last = lines(&shop, &payment).pop().unwrap();
+        assert_eq!(last, ("payment.not_refundable".into(), why));
+    }
+
+    let shop = Shop::new(&coin);
+    let payment = shop.payment(&[&coin], fee + 1).await;
+    let answer = shop
+        .sell_at(1, Some(payment.again()), Err("failed".into()))
+        .await;
+    assert_eq!(answer.body["refund"]["satoshis"], 1);
 }
 
 #[tokio::test]
 async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
     let coin = coin(OP_TRUE);
-    let not_sent = "payment.refund_owed";
-    for (err, told, logged) in [
+    let txid = || "ab".repeat(32);
+    let debug = || "words".to_string();
+    let unavailable = |reason: &str| PaymentRefundError::InputUnavailable {
+        debug: format!("words [reason: {reason}]"),
+    };
+    let owed = [
+        (unavailable("sourcePending"), "(sourcePending)"),
+        (unavailable("spent"), "(spent)"),
         (
-            RefundError::CreateAction("down".into()),
-            "could not be paid",
-            not_sent,
+            PaymentRefundError::NamedInputsShort { debug: debug() },
+            "does not cover",
         ),
         (
-            RefundError::BeefConstruction("cut".into()),
-            "could not be paid",
-            not_sent,
+            PaymentRefundError::UnexpectedTemplate("2 inputs,\nnot 1".into()),
+            "2 inputs, not 1",
         ),
         (
-            RefundError::ProcessAction("lost".into()),
-            "not confirmed",
-            "payment.refund_unconfirmed",
+            PaymentRefundError::NotSent {
+                txid: txid(),
+                debug: debug(),
+            },
+            "not sent",
         ),
-    ] {
+        (RefundError::CreateAction("down".into()).into(), "down"),
+        (RefundError::BeefConstruction("cut".into()).into(), "cut"),
+    ];
+    let unconfirmed = [
+        (
+            PaymentRefundError::ProcessAction {
+                txid: txid(),
+                debug: "lost".into(),
+            },
+            "lost",
+        ),
+        (
+            PaymentRefundError::SendFailed {
+                txid: txid(),
+                debug: debug(),
+            },
+            "failed",
+        ),
+    ];
+    let owed = owed
+        .into_iter()
+        .map(|(err, why)| (err, why, "could not be paid", "payment.refund_owed"));
+    let unconfirmed = unconfirmed
+        .into_iter()
+        .map(|(err, why)| (err, why, "not confirmed", "payment.refund_unconfirmed"));
+    for (err, why, told, logged) in owed.chain(unconfirmed) {
         let shop = Shop::new(&coin);
         let payment = shop.payment(&[&coin], 137).await;
         shop.wallet.refund_fails.replace(Some(err));
@@ -686,70 +787,50 @@ async fn a_refund_that_cannot_be_paid_is_told_and_owed() {
             refused(&answer),
             is(500, "ERR_SERVICE_FAILED_REFUND_FAILED")
         );
-        assert_eq!(answer.body["owed_sats"], 137);
+        assert_eq!(answer.body["owed_sats"], 114);
         assert_eq!(answer.body["txid"], payment.txid());
+        assert!(answer.body.get("retryable").is_none());
         let text = answer.body["description"].as_str().unwrap();
         assert!(text.contains(told), "{text}");
         assert_eq!(
             events(&shop, &payment),
             ["payment.credited", "payment.work_failed", logged]
         );
+        let (_, line) = lines(&shop, &payment).pop().unwrap();
+        assert!(line.starts_with("114 satoshis: "), "{line}");
+        assert!(line.contains(why), "{line}");
         assert_eq!(shop.pay(&payment).await.status, 409);
         assert_eq!(shop.wallet.refunds.borrow().len(), 1);
     }
 }
 
-/// The client's own refusal of an action the storage server built.
-fn not_signed(rule: RefusedRule, abort_error: Option<&str>) -> RefundError {
-    let refused = json!({"rule": rule, "abort_error": abort_error});
-    serde_json::from_value::<RefusedAction>(refused)
-        .unwrap()
-        .into()
+/// Every file under `src/`, read whole.
+fn sources(dir: &std::path::Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap());
+    entries
+        .flat_map(|entry| match entry.path() {
+            path if path.is_dir() => sources(&path),
+            path => vec![std::fs::read_to_string(path).unwrap()],
+        })
+        .collect()
 }
 
-#[tokio::test]
-async fn a_refund_that_was_not_signed_is_owed_and_its_line_names_the_rule() {
-    let coin = coin(OP_TRUE);
-    let charge = |cap| RefusedRule::Charge {
-        satoshis: 5_680,
-        purpose: "storage-commission".into(),
-        cap,
-    };
-    let fee = RefusedRule::Fee {
-        satoshis: 900,
-        bound: 113,
-    };
-    let aborted = "nothing was signed, and the action was aborted";
-    for (err, why) in [
-        (
-            not_signed(charge(None), None),
-            format!("the storage server asks a charge of 5680 satoshis (\"storage-commission\"), and no cap is set; {aborted}"),
-        ),
-        (
-            not_signed(charge(Some(5_000)), None),
-            format!("the storage server asks a charge of 5680 satoshis (\"storage-commission\"), above the cap of 5000; {aborted}"),
-        ),
-        (
-            not_signed(fee, Some("no\nanswer")),
-            "the fee is 900 satoshis, above the bound of 113; nothing was signed, and the action was not aborted: \"no\\nanswer\"".into(),
-        ),
+#[test]
+fn the_one_payout_call_spends_the_payments_own_output() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = sources(&src).concat();
+    // Joined here, so that this test does not name them itself.
+    let named = |call: [&str; 2]| source.matches(&call.concat()).count();
+    for call in [
+        ["issue_", "refund("],
+        ["issue_", "refund_with"],
+        ["create_", "action"],
+        ["sign_", "action"],
+        ["process_", "action"],
     ] {
-        let shop = Shop::new(&coin);
-        let payment = shop.payment(&[&coin], 137).await;
-        shop.wallet.refund_fails.replace(Some(err));
-        let answer = shop.sell(Some(payment.again()), Err("failed".into())).await;
-        assert_eq!(
-            refused(&answer),
-            is(500, "ERR_SERVICE_FAILED_REFUND_FAILED")
-        );
-        assert_eq!(answer.body["owed_sats"], 137);
-        assert!(!answer.body.to_string().contains("charge"), "{answer:?}");
-        let last = lines(&shop, &payment).pop().unwrap();
-        assert_eq!(
-            last,
-            ("payment.refund_owed".into(), format!("137 satoshis: {why}"))
-        );
+        assert_eq!(named(call), 0, "{}", call.concat());
     }
+    assert_eq!(named(["issue_refund", "_from_payment("]), 1);
 }
 
 #[test]
@@ -832,7 +913,7 @@ mod signed {
         let payment = shop.payment(&[&coin], PRICE).await;
         answers.push((500, shop.sell(Some(payment), failed()).await));
         let payment = shop.payment(&[&coin], PRICE).await;
-        let down = RefundError::CreateAction("down".into());
+        let down = RefundError::CreateAction("down".into()).into();
         shop.wallet.refund_fails.replace(Some(down));
         answers.push((500, shop.sell(Some(payment), failed()).await));
 
@@ -898,14 +979,25 @@ mod signed {
         }
     }
 
+    /// How the stand-in storage server answers a refund.
+    #[derive(Default, PartialEq)]
+    enum Refunding {
+        #[default]
+        Sends,
+        LosesTheAnswer,
+        /// Its refusal of the payment's output as an input, with this reason.
+        Refuses(&'static str),
+        /// It adds a second coin of the wallet's and a charge of its own.
+        AddsACoin,
+    }
+
     /// A stand-in for the storage server at `STORAGE_URL`: the adapter's own
     /// client calls it, and each of its answers is signed. The agent's wallet
-    /// there holds one coin of 10,000 satoshis, and a refund built there pays a
-    /// fee of 23 and `charge`.
+    /// there holds `paid`, the payment, and a refund built there pays a fee of 23.
     #[derive(Default)]
     struct Storage {
-        charge: u64,
-        loses_the_answer: bool,
+        refunding: Refunding,
+        paid: RefCell<Option<Payment>>,
         peer: RefCell<(String, String)>,
         calls: RefCell<Vec<String>>,
         labels: RefCell<Value>,
@@ -928,11 +1020,14 @@ mod signed {
             storage
         }
 
-        /// The coin the agent's wallet holds: one the buyer paid it.
-        fn coin() -> Transaction {
-            let buyer = key(2).public_key().to_hex();
-            let lock = expected_brc29_locking_script(&key(1).to_hex(), &buyer, "Y29pbg==", "MQ==");
-            coin(&LockingScript::from_hex(&lock.unwrap()).unwrap().to_binary())
+        /// The payment's transaction, and the BEEF it came in.
+        fn paid(&self) -> (Transaction, Beef) {
+            let paid = self.paid.borrow();
+            let paid = paid.as_ref().unwrap();
+            let beef = Beef::from_binary(&paid.transaction[36..]).unwrap();
+            let id = bsv_sdk::Txid::from_hex(&paid.txid()).unwrap();
+            let tx = beef.find_txid(id).unwrap().tx().unwrap().clone();
+            (tx, beef)
         }
 
         async fn answer(&self, mut request: Request) -> Response {
@@ -952,16 +1047,27 @@ mod signed {
             let method = text(&asked["method"]);
             self.calls.borrow_mut().push(method.clone());
             let args = &asked["params"][1];
+            let mut refusal = None;
             let result = match method.as_str() {
                 "findOrInsertUser" => json!({"userId": 1}),
                 "internalizeAction" => json!({"accepted": true}),
-                "createAction" => self.build(args),
+                "createAction" => match self.refunding {
+                    Refunding::Refuses(reason) => {
+                        refusal = Some(json!({"code": -32602, "message": "refused", "data": {
+                            "code": "ERR_INPUT_UNAVAILABLE",
+                            "reason": reason,
+                            "outpoint": args["inputs"][0]["outpoint"]
+                        }}));
+                        Value::Null
+                    }
+                    _ => self.build(args),
+                },
                 "abortAction" => json!({"aborted": args["reference"] == "ref"}),
                 "processAction" => {
                     let raw: Vec<u8> = serde_json::from_value(args["rawTx"].clone()).unwrap();
                     let sent = Transaction::from_binary(&raw).unwrap();
                     self.sent.borrow_mut().push(sent);
-                    if self.loses_the_answer {
+                    if self.refunding == Refunding::LosesTheAnswer {
                         return Response::error("the answer was lost", 502).unwrap();
                     }
                     json!({"sendWithResults": []})
@@ -979,46 +1085,58 @@ mod signed {
                 peer_identity_key,
                 request_id: from_base64(&id.unwrap()).unwrap().try_into().unwrap(),
             };
-            let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+            let mut answer = json!({"jsonrpc": "2.0", "id": asked["id"]});
+            match refusal {
+                Some(error) => answer["error"] = error,
+                None => answer["result"] = result,
+            }
             sign_json_response(&answer, 200, &[], &session).unwrap()
         }
 
-        /// The action for the one output asked.
+        /// The action for the one output asked, spending the one input named.
         fn build(&self, args: &Value) -> Value {
             self.labels.replace(args["labels"].clone());
-            let coin = Self::coin();
-            let mut beef = Beef::new();
-            let bump = beef.merge_bump(Self::proof(&coin));
-            beef.merge_raw_tx(coin.to_binary(), Some(bump)).unwrap();
+            let (tx, beef) = self.paid();
+            let named = args["inputs"].as_array().unwrap();
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0]["outpoint"], format!("{}.0", tx.txid()));
+            assert_eq!(args["options"]["namedInputsOnly"], true);
+            let paid = self.paid.borrow();
+            let paid = paid.as_ref().unwrap();
+            let held = tx.outputs()[0].satoshis.unwrap();
             let asked = &args["outputs"][0];
-            let change = 10_000 - asked["satoshis"].as_u64().unwrap() - 23 - self.charge;
+            assert_eq!(asked["satoshis"], held - 23);
+            let mut inputs = vec![json!({
+                "vin": 0,
+                "sourceTxid": tx.txid().to_string(),
+                "sourceVout": 0,
+                "sourceSatoshis": held,
+                "sourceLockingScript": tx.outputs()[0].locking_script.to_hex(),
+                "unlockingScriptLength": 106,
+                "providedBy": "storage",
+                "type": "P2PKH",
+                "derivationPrefix": paid.prefix,
+                "derivationSuffix": paid.suffix,
+                "senderIdentityKey": key(2).public_key().to_hex()
+            })];
             let mut outputs = vec![
                 json!({"vout": 0, "satoshis": asked["satoshis"], "lockingScript": asked["lockingScript"], "providedBy": "you"}),
-                json!({"vout": 1, "satoshis": change, "lockingScript": "", "providedBy": "storage", "purpose": "change", "derivationSuffix": "Y2hhbmdl"}),
             ];
-            if self.charge > 0 {
-                outputs.push(json!({"vout": 2, "satoshis": self.charge, "lockingScript": "51", "providedBy": "storage", "purpose": "storage-commission"}));
+            if self.refunding == Refunding::AddsACoin {
+                let mut coin = inputs[0].clone();
+                coin["vin"] = 1.into();
+                coin["sourceTxid"] = "22".repeat(32).into();
+                inputs.push(coin);
+                outputs.push(json!({"vout": 1, "satoshis": 50, "lockingScript": "51", "providedBy": "storage", "purpose": "storage-commission"}));
             }
             json!({
                 "reference": "ref",
                 "version": 1,
                 "lockTime": 0,
                 "derivationPrefix": "c2VydmVy",
-                "inputs": [{
-                    "vin": 0,
-                    "sourceTxid": coin.txid().to_string(),
-                    "sourceVout": 0,
-                    "sourceSatoshis": 10_000,
-                    "sourceLockingScript": coin.outputs()[0].locking_script.to_hex(),
-                    "unlockingScriptLength": 106,
-                    "providedBy": "storage",
-                    "type": "P2PKH",
-                    "derivationPrefix": "Y29pbg==",
-                    "derivationSuffix": "MQ==",
-                    "senderIdentityKey": key(2).public_key().to_hex()
-                }],
+                "inputs": inputs,
                 "outputs": outputs,
-                "inputBeef": beef.to_binary().unwrap()
+                "inputBeef": beef.clone().to_binary().unwrap()
             })
         }
 
@@ -1047,7 +1165,7 @@ mod signed {
         }
 
         fn serve_transaction(&self, txid: &str) -> Value {
-            let coin = Self::coin();
+            let (coin, _) = self.paid();
             if coin.txid() == *txid {
                 return json!({"rawTx": coin.to_hex(), "merklePath": Self::proof(&coin).to_hex().unwrap()});
             }
@@ -1063,12 +1181,13 @@ mod signed {
     }
 
     /// Pays 137 satoshis for work that fails, at a door whose wallet is the one
-    /// it ships with, `STORAGE_CHARGE_CAP` being `cap`; then presents the payment
-    /// again. The first answer, and its last line in the log.
-    async fn refund_at(storage: &Storage, cap: &str) -> (Answer, (String, String)) {
+    /// it ships with, then presents the payment again. The first answer, and its
+    /// last line in the log.
+    async fn refund_at(storage: &Storage) -> (Answer, (String, String)) {
         let coin = coin(OP_TRUE);
         let shop = Shop::new(&coin);
         let payment = shop.payment(&[&coin], 137).await;
+        storage.paid.replace(Some(payment.again()));
         let door = Door {
             key: &shop.key,
             buyer: &shop.buyer,
@@ -1076,10 +1195,7 @@ mod signed {
             work_limit: None,
             headers: &shop.headers,
             claims: Claims(&shop.claims),
-            wallet: StorageWallet {
-                key: &shop.key,
-                charge_cap: storage_charge_cap(Some(cap)).unwrap(),
-            },
+            wallet: StorageWallet { key: &shop.key },
         };
         let failed = || async { Err("failed".to_string()) };
         let answer = door.sell(Some(payment.again()), failed).await;
@@ -1091,15 +1207,16 @@ mod signed {
         (answer, last)
     }
 
-    /// The buyer holds the whole payment in output 0 of the one refund sent, and
-    /// its derivation is the one the README finds a receipt by: that of the
-    /// payment's txid and output 0.
-    fn refunded_whole(storage: &Storage, answer: &Answer) -> String {
+    /// The one refund sent spends the payment's output 0 and nothing else, and
+    /// pays the buyer the payment less the fee. Its derivation is the one the
+    /// README finds a receipt by: that of the payment's txid and output 0.
+    fn refunded_from_the_payment(storage: &Storage, answer: &Answer, line: (String, String)) {
         assert_eq!(answer.body["code"], "ERR_SERVICE_FAILED_REFUND_ISSUED");
         let refund = &answer.body["refund"];
         let half = |name: &str| refund[name].as_str().unwrap().to_string();
+        let paid = answer.body["txid"].as_str().unwrap();
         let derivation = refund_derivation(&PaymentOutpoint {
-            txid: answer.body["txid"].as_str().unwrap().into(),
+            txid: paid.into(),
             vout: 0,
         });
         assert_eq!(
@@ -1114,73 +1231,71 @@ mod signed {
         );
         let sent = storage.sent.borrow();
         assert_eq!(sent.len(), 1);
-        let first = &sent[0].outputs()[0];
-        assert_eq!(first.satoshis, Some(137));
-        assert_eq!(first.locking_script.to_hex(), lock.unwrap());
-        assert_eq!(refund["satoshis"], 137);
+        let (inputs, outputs) = (sent[0].inputs(), sent[0].outputs());
+        assert_eq!((inputs.len(), outputs.len()), (1, 1));
+        assert_eq!(inputs[0].get_source_txid().unwrap().to_string(), paid);
+        assert_eq!(inputs[0].source_output_index, 0);
+        assert_eq!(outputs[0].satoshis, Some(114));
+        assert_eq!(outputs[0].locking_script.to_hex(), lock.unwrap());
+        assert_eq!(refund["satoshis"], 114);
         assert_eq!(half("txid"), sent[0].txid().to_string());
-        half("txid")
-    }
-
-    fn owed_and_not_signed(storage: &Storage, answer: &Answer) {
-        assert_eq!(refused(answer), is(500, "ERR_SERVICE_FAILED_REFUND_FAILED"));
-        assert_eq!(answer.body["owed_sats"], 137);
-        assert!(storage.sent.borrow().is_empty());
-        assert_eq!(storage.asked("abortAction"), 1);
+        let detail = format!("{} 114 satoshis fee=23", half("txid"));
+        assert_eq!(line, ("payment.refunded".into(), detail));
     }
 
     #[wasm_bindgen_test]
-    async fn a_refund_with_no_storage_charge_is_sent_once_with_no_cap_set() {
+    async fn a_refund_spends_the_payments_own_output_and_is_sent_once() {
         let storage = Storage::default().serve();
-        let (answer, line) = refund_at(&storage, "").await;
-        let txid = refunded_whole(&storage, &answer);
-        let left = format!("{txid} fee=23 storage_charge=0 change=9840 change_outputs=1");
-        assert_eq!(line, ("payment.refunded".into(), left));
+        let (answer, line) = refund_at(&storage).await;
+        refunded_from_the_payment(&storage, &answer, line);
     }
 
     #[wasm_bindgen_test]
-    async fn a_storage_charge_within_the_cap_is_paid_once_and_logged() {
-        let charge = 5_680;
+    async fn a_refund_whose_answer_was_lost_is_recovered_from_its_payment() {
         let storage = Storage {
-            charge,
+            refunding: Refunding::LosesTheAnswer,
             ..Default::default()
         };
         let storage = storage.serve();
-        let (answer, line) = refund_at(&storage, "6000").await;
-        let txid = refunded_whole(&storage, &answer);
-        let left = format!("{txid} fee=23 storage_charge=5680 (\"storage-commission\") change=4160 change_outputs=1");
-        assert_eq!(line, ("payment.refunded".into(), left));
+        let (answer, line) = refund_at(&storage).await;
+        assert!(storage.asked("listActions") > 0);
+        refunded_from_the_payment(&storage, &answer, line);
     }
 
     #[wasm_bindgen_test]
-    async fn a_storage_charge_with_no_cap_or_above_it_is_not_signed_and_the_refund_is_owed() {
-        for (cap, words) in [("", "and no cap is set"), ("5000", "above the cap of 5000")] {
-            let charge = 5_680;
+    async fn a_refund_the_payments_output_cannot_pay_is_owed_and_nothing_is_signed() {
+        for (refunding, aborts, why) in [
+            (
+                Refunding::Refuses("sourcePending"),
+                0,
+                "the payment output is unavailable (sourcePending)",
+            ),
+            (
+                Refunding::Refuses("spent"),
+                0,
+                "the payment output is unavailable (spent)",
+            ),
+            (
+                Refunding::AddsACoin,
+                1,
+                "unexpected createAction template: 2 inputs, not 1",
+            ),
+        ] {
             let storage = Storage {
-                charge,
+                refunding,
                 ..Default::default()
             };
             let storage = storage.serve();
-            let (answer, line) = refund_at(&storage, cap).await;
-            owed_and_not_signed(&storage, &answer);
-            let why = format!("137 satoshis: the storage server asks a charge of 5680 satoshis (\"storage-commission\"), {words}; nothing was signed, and the action was aborted");
-            assert_eq!(line, ("payment.refund_owed".into(), why));
+            let (answer, line) = refund_at(&storage).await;
+            let code = "ERR_SERVICE_FAILED_REFUND_FAILED";
+            assert_eq!(refused(&answer), is(500, code));
+            assert_eq!(answer.body["owed_sats"], 114);
+            assert!(storage.sent.borrow().is_empty());
+            assert_eq!(storage.asked("processAction"), 0);
+            assert_eq!(storage.asked("abortAction"), aborts);
+            let detail = format!("114 satoshis: {why}");
+            assert_eq!(line, ("payment.refund_owed".into(), detail));
         }
-    }
-
-    #[wasm_bindgen_test]
-    async fn a_refund_whose_answer_was_lost_is_recovered_by_its_derivation() {
-        let storage = Storage {
-            charge: 5_680,
-            loses_the_answer: true,
-            ..Default::default()
-        };
-        let storage = storage.serve();
-        let (answer, line) = refund_at(&storage, "6000").await;
-        assert!(storage.asked("listActions") > 0);
-        let txid = refunded_whole(&storage, &answer);
-        let left = format!("{txid} fee=23 storage_charge_and_change=9840");
-        assert_eq!(line, ("payment.refunded".into(), left));
     }
 
     #[wasm_bindgen_test]

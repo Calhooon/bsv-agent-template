@@ -1,5 +1,15 @@
 # Changelog
 
+## A refund spends the payment's own output - 2026-12-27
+
+- CHANGE OF BEHAVIOUR: a refund is one transaction whose only input is the payment's own output. It returns the payment less the network fee (23 satoshis), and the agent's other coins are never used for a refund. `owed_sats` is that same amount.
+- A refund needs a storage server that lets a payment's output be named as an input and adds no charge, as `bsv-wallet-infra-cloudflare` does. Where the server answers otherwise, nothing is sent and the refund is owed.
+- A payment at or under the network fee is not refunded: the answer says so, with `owed_sats` 0, and the log has `payment.not_refundable`.
+- The example price is 100 satoshis: a refund of it returns 77.
+- The `payment.refunded` line is the refund's txid, the amount returned and the network fee. A refund's receipt is found by `recover_refund`; one sent before this version, by `recover_refund_by_derivation`.
+
+Upgrading a fork: take the new `src/door.rs`, set `STORAGE_URL` in it to a storage server that sends such a refund, and set your price well above the network fee.
+
 ## 0.8.5 line - 2026-12-24
 
 - Move to adapter 0.8.5 and core 0.5.4; bsv-rs 0.9.15 and the other locked dependencies are unchanged.
