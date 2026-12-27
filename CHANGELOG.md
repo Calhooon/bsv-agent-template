@@ -3,7 +3,8 @@
 ## A refund spends the payment's own output - 2026-12-27
 
 - CHANGE OF BEHAVIOUR: a refund is one transaction whose only input is the payment's own output. It returns the payment less the network fee (23 satoshis), and the agent's other coins are never used for a refund. `owed_sats` is that same amount.
-- A refund needs a storage server that lets a payment's output be named as an input and adds no charge, as `bsv-wallet-infra-cloudflare` does. Where the server answers otherwise, nothing is sent and the refund is owed.
+- A refund carries no storage charge, whatever `STORAGE_CHARGE_CAP` is set to. On a storage server that adds a charge to every spend, as the default one does, a refund cannot be sent and is owed: the door tells the buyer so, signed, and the operator settles it by hand. For refunds to be sent by themselves, use a storage server that adds no charge to a spend and lets a payment's output be named as an input, as `bsv-wallet-infra-cloudflare` does.
+- `STORAGE_CHARGE_CAP` is read and checked as before: a value that is not a whole number of satoshis is a signed 500 before a price is quoted.
 - A payment at or under the network fee is not refunded: the answer says so, with `owed_sats` 0, and the log has `payment.not_refundable`.
 - The example price is 100 satoshis: a refund of it returns 77.
 - The `payment.refunded` line is the refund's txid, the amount returned and the network fee. A refund's receipt is found by `recover_refund`; one sent before this version, by `recover_refund_by_derivation`.

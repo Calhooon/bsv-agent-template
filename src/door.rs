@@ -141,8 +141,8 @@ fn setting(env: &Env, name: &str) -> Option<String> {
     Some(text.unwrap_or_else(|| "not text".into()))
 }
 
-/// The most satoshis of the storage server's own charge that one refund may
-/// pay. Absent or blank is no cap: a charge is refused.
+/// The storage charge cap, in satoshis. Absent or blank is no cap. A refund
+/// signs no storage charge, whatever the cap is.
 fn storage_charge_cap(value: Option<&str>) -> Result<Option<u64>, Answer> {
     let value = value.unwrap_or_default().trim();
     if value.is_empty() {
